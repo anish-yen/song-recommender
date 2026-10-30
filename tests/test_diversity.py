@@ -73,7 +73,7 @@ def test_empty_pool(near_duplicates):
 
 
 def test_relevance_scale_does_not_change_the_picks(near_duplicates):
-    """Blend scores are z-score sums, not cosines; an affine rescale must not matter."""
+    """Relevance can arrive on any scale; an affine rescale must not matter."""
     pool = ranked(near_duplicates, QUERY)
 
     def rescaled(scale, shift):
