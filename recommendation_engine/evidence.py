@@ -92,6 +92,18 @@ def _agrees(term: dict[str, str], estimates: dict[str, object]) -> bool:
     return estimates.get(term["attribute"]) == term["value"]
 
 
+def _agreement(
+    terms: list[dict[str, str]],
+    estimates: dict[str, object],
+    filters_passed: list[dict[str, object]],
+) -> list[dict[str, str]]:
+    """Search words the tagger agrees with, minus any a filter already states."""
+    filtered = {(e["attribute"], e["value"]) for e in filters_passed
+                if isinstance(e["value"], str)}  # a tempo filter's value is a range
+    return [t for t in terms
+            if _agrees(t, estimates) and (t["attribute"], t["value"]) not in filtered]
+
+
 @dataclasses.dataclass(frozen=True)
 class ExplainedResults:
     results: list[Recommendation]
@@ -188,10 +200,7 @@ def _with_evidence(
                 shared = shared_with_seed(seed_attrs, (estimates, measurements))
                 if shared:
                     evidence["shared_with_seed"] = shared
-            filtered = {(e["attribute"], e["value"]) for e in evidence.get("filters_passed", [])
-                        if isinstance(e["value"], str)}  # a tempo filter's value is a range
-            agreed = [t for t in terms or [] if _agrees(t, estimates)
-                      and (t["attribute"], t["value"]) not in filtered]
+            agreed = _agreement(terms or [], estimates, evidence.get("filters_passed", []))
             if agreed:
                 evidence["query_agreement"] = {"kind": ESTIMATE_KIND, "terms": agreed}
         explained.append(dataclasses.replace(rec, evidence=evidence))
@@ -274,6 +283,57 @@ def explained_similar(
     )
 
 
+def explained_blend(
+    catalog: Catalog,
+    query_vector: np.ndarray,
+    seed_id: str,
+    *,
+    query_text: str,
+    attributes: dict[str, dict[str, object]] | None,
+    filters: AttributeFilters = AttributeFilters(),
+    k: int = 10,
+    neighborhood: int = 200,
+    query_space: EmbeddingSpace | None = None,
+    max_per_artist: int | None = None,
+) -> ExplainedResults:
+    """A seed and a search together: the seed picks the neighbourhood, the words rank it.
+
+    The ``neighborhood`` tracks that sound closest to the seed (filters applied, seed
+    excluded) are ranked by how closely they match the query. Every result therefore
+    sounds like the seed, and among those it is the best match for the words. A
+    catalog-wide sum of z-scored cosines let in compromise tracks that matched
+    neither (FMA-small: median worst seed rank 1,421 of 7,992 in a top 10).
+    """
+    hood = explained_similar(catalog, seed_id, attributes=attributes, filters=filters,
+                             k=neighborhood)
+    near = {r.track_id: r for r in hood.results}
+    if not near:
+        return ExplainedResults([], hood.hidden_mismatch, hood.hidden_unknown)
+    ranked = search(catalog, query_vector, k=min(k, len(near)), query_space=query_space,
+                    exclude=frozenset(catalog.track_ids) - near.keys(),
+                    max_per_artist=max_per_artist)
+    seed_title = str(catalog.metadata.get(seed_id, {}).get("title", seed_id))
+    terms = query_terms(query_text)
+    explained = []
+    for rank, rec in enumerate(ranked, start=1):
+        seed_evidence = near[rec.track_id].evidence
+        seed_match = seed_evidence["match"]
+        evidence = {key: value for key, value in seed_evidence.items() if key != "match"}
+        evidence["match"] = {
+            "kind": "blend", "rank": rank, "of": len(near), "query": query_text,
+            "similarity": round(rec.similarity, 4),
+            "seed_track_id": seed_id, "seed_title": seed_title,
+            "seed_rank": seed_match["rank"], "seed_of": seed_match["of"],
+            "seed_similarity": seed_match["similarity"],
+        }
+        agreed = _agreement(terms, evidence.get("estimates", {}),
+                            evidence.get("filters_passed", []))
+        if agreed:
+            evidence["query_agreement"] = {"kind": ESTIMATE_KIND, "terms": agreed}
+        explained.append(dataclasses.replace(rec, evidence=evidence))
+    return ExplainedResults(explained, hood.hidden_mismatch, hood.hidden_unknown)
+
+
 # ------------------------------------------------------------------------ wording
 
 
@@ -321,10 +381,13 @@ def summarize(evidence: dict[str, object]) -> list[str]:
     """Reference wording: measured facts stated plainly, estimates marked as such."""
     match = evidence["match"]
     if match["kind"] == "query":
-        why = f"closest sound match to \"{match['query']}\""
+        why = f"closest sound match to \"{match['query']}\" (rank {match['rank']} of {match['of']})"
+    elif match["kind"] == "seed":
+        why = f"sounds closest to {match['seed_title']} (rank {match['rank']} of {match['of']})"
     else:
-        why = f"sounds closest to {match['seed_title']}"
-    why += f" (rank {match['rank']} of {match['of']})"
+        why = (f"best match for \"{match['query']}\" (rank {match['rank']}) among the "
+               f"{match['of']} songs that sound closest to {match['seed_title']} "
+               f"(#{match['seed_rank']} closest)")
     if "filters_passed" in evidence:
         why += "; passed your filters: " + ", ".join(
             _describe_filter(e) for e in evidence["filters_passed"]
@@ -365,8 +428,8 @@ def _anchor(match: dict[str, object]) -> str:
         return f"#{match['rank']} of {match['of']:,} for \"{match['query']}\""
     if match["kind"] == "seed":
         return f"#{match['rank']} of {match['of']:,} closest in sound to {match['seed_title']}"
-    return (f"#{match['query_rank']} for \"{match['query']}\" and "
-            f"#{match['seed_rank']} closest to {match['seed_title']} (equal weight)")
+    return (f"#{match['rank']} for \"{match['query']}\" among the {match['of']:,} songs "
+            f"closest to {match['seed_title']} (#{match['seed_rank']} closest)")
 
 
 def _lead(evidence: dict[str, object]) -> tuple[str | None, set[str]]:

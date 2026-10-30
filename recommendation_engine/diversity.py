@@ -79,8 +79,8 @@ def _pool_scaled(scores: np.ndarray) -> np.ndarray:
     """Map the pool's scores onto [0, 1] so ``lambda_`` means the same in every mode.
 
     Mood-search scores (text-to-audio cosine) span ~0.1 over a 50-track pool,
-    similar-song scores (audio-to-audio cosine) ~0.15, and blended scores are sums
-    of z-scores. Redundancy is always an audio-to-audio cosine, so only relevance
+    and similar-song scores (audio-to-audio cosine) ~0.15; a blend is ranked on its
+    text-to-audio cosine. Redundancy is always an audio-to-audio cosine, so only relevance
     needs rescaling. Order is preserved, so ``lambda_ = 1.0`` is still plain order.
     """
     spread = float(scores.max() - scores.min())

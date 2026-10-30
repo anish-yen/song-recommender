@@ -13,6 +13,7 @@ from recommendation_engine.agreement import compare_with_labels
 from recommendation_engine.attributes import ESTIMATE_KIND, MEASURED_KIND
 from recommendation_engine.errors import RecommenderError
 from recommendation_engine.evidence import (
+    explained_blend,
     explained_search,
     explained_similar,
     query_terms,
@@ -193,6 +194,71 @@ class TestExplainedSimilar:
         assert ids(out) == ["b", "d"]
         assert (out.hidden_mismatch, out.hidden_unknown) == (0, 1)
         assert out.results[0].evidence["match"]["of"] == 2
+
+
+class TestExplainedBlend:
+    """Seeded from d [-1,0,0,0], the other tracks rank b (0.0) > c (-0.707) > a (-1.0);
+    the query [1,0,0,0] ranks a > c > b. With a 2-track neighbourhood only b and c are
+    eligible, so a never appears even though it is the best match for the words."""
+
+    def test_seed_picks_the_neighbourhood_and_words_rank_it(self, catalog):
+        out = explained_blend(catalog, QUERY, "d", query_text="q", attributes=ATTRS,
+                              neighborhood=2)
+        assert ids(out) == ["c", "b"]
+
+    def test_match_reports_both_ranks(self, catalog):
+        out = explained_blend(catalog, QUERY, "d", query_text="q", attributes=ATTRS,
+                              neighborhood=2)
+        assert out.results[0].evidence["match"] == {
+            "kind": "blend", "rank": 1, "of": 2, "query": "q", "similarity": 0.7071,
+            "seed_track_id": "d", "seed_title": "Title d", "seed_rank": 2, "seed_of": 3,
+            "seed_similarity": -0.7071,
+        }
+
+    def test_filters_apply_before_the_neighbourhood(self, catalog):
+        out = explained_blend(catalog, QUERY, "d", query_text="q", attributes=ATTRS,
+                              filters=AttributeFilters(vocals="instrumental"), neighborhood=2)
+        # a is vocal (mismatch), c has no vocals estimate (unknown): only b is left.
+        assert ids(out) == ["b"]
+        assert (out.hidden_mismatch, out.hidden_unknown) == (1, 1)
+
+    def test_nothing_left_after_filters_is_an_empty_list(self, catalog):
+        out = explained_blend(catalog, QUERY, "d", query_text="q", attributes=ATTRS,
+                              filters=AttributeFilters(genre="rock"))
+        assert out.results == []
+        assert (out.hidden_mismatch, out.hidden_unknown) == (2, 1)
+
+    def test_artist_cap_applies_within_the_neighbourhood(self, catalog):
+        out = explained_blend(catalog, QUERY, "b", query_text="q", attributes=ATTRS,
+                              neighborhood=3, max_per_artist=1)
+        assert ids(out) == ["a", "d"]  # c shares a's artist
+
+    def test_search_words_the_tagger_agrees_with_are_reported(self, catalog):
+        out = explained_blend(catalog, QUERY, "d", query_text="calm", attributes=ATTRS,
+                              neighborhood=2)
+        by_id = {r.track_id: r.evidence for r in out.results}
+        assert by_id["b"]["query_agreement"]["terms"] == [
+            {"term": "calm", "attribute": "mood", "value": "calm"}]
+        assert "query_agreement" not in by_id["c"]
+
+    def test_what_the_result_shares_with_the_seed_is_kept(self, catalog):
+        out = explained_blend(catalog, QUERY, "d", query_text="q", attributes=ATTRS,
+                              neighborhood=2)
+        b = {r.track_id: r.evidence for r in out.results}["b"]
+        assert b["shared_with_seed"] == {"estimates": {"kind": ESTIMATE_KIND,
+                                                       "vocals": "instrumental"}}
+
+    def test_wording_names_the_words_rank_and_the_seed_rank(self, catalog):
+        c = explained_blend(catalog, QUERY, "d", query_text="q", attributes=ATTRS,
+                            neighborhood=2).results[0].evidence
+        assert short_reason(c) == (
+            '#1 for "q" among the 2 songs closest to Title d (#2 closest) · '
+            "estimated jazz · high energy for this catalog (measured)"
+        )
+        assert summarize(c)[0] == (
+            'Why: best match for "q" (rank 1) among the 2 songs that sound closest '
+            "to Title d (#2 closest)"
+        )
 
 
 class TestSummary:

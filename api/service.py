@@ -3,8 +3,8 @@
 ``Recommender`` holds one loaded catalog, its attribute estimates, and one text
 encoder, and answers the three questions the frontend asks: mood search, similar
 songs, and the two combined. Everything ranking-related is delegated to
-``recommendation_engine``; this module only chooses the path, blends scores when a
-query and a seed arrive together, and shapes results for the frontend.
+``recommendation_engine``; this module only chooses the path, validates the request,
+and shapes results for the frontend.
 """
 
 from __future__ import annotations
@@ -17,17 +17,18 @@ import numpy as np
 
 from recommendation_engine.attributes import LABELS, load_attributes
 from recommendation_engine.diversity import DEFAULT_LAMBDA, DEFAULT_POOL, mmr_rerank
-from recommendation_engine.errors import IndexCorruptError, RecommenderError
+from recommendation_engine.errors import IndexCorruptError
 from recommendation_engine.evidence import (
+    explained_blend,
     explained_search,
     explained_similar,
     short_reason,
     track_estimates,
     track_measurements,
 )
-from recommendation_engine.filters import ENERGY_BANDS, TEMPO_LIMITS, AttributeFilters, apply_filters
+from recommendation_engine.filters import ENERGY_BANDS, TEMPO_LIMITS, AttributeFilters
 from recommendation_engine.index import load_index
-from recommendation_engine.similarity import Catalog, cosine_scores, rank_by_score
+from recommendation_engine.similarity import Catalog
 
 #: Upper bound on results per request; the design target is 10.
 MAX_K = 50
@@ -36,9 +37,12 @@ MAX_K = 50
 MAX_QUERY_CHARS = 400
 #: Candidates retrieved per request before the diversity rerank picks ``k``.
 CANDIDATE_POOL = DEFAULT_POOL
-#: Weight of each path's z-scored cosine when a query and a seed arrive together.
-#: Equal weighting is a starting guess, not a tuned value.
-BLEND_WEIGHTS = {"query": 1.0, "seed": 1.0}
+#: When a query and a seed arrive together, the words rank this many of the seed's
+#: nearest tracks. On FMA-small, 200 kept every top-10 result within the seed's 200
+#: nearest while reaching a median query rank of 632 (a catalog-wide z-score sum:
+#: median worst seed rank 1,421). The page offers 50 / 200 / 800.
+SEED_NEIGHBORHOOD = 200
+MAX_NEIGHBORHOOD = 2000
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,11 +66,11 @@ class Answer:
     hidden_unknown: int = 0
 
 
-def _zscore(values: np.ndarray) -> np.ndarray:
-    spread = float(values.std())
-    if spread < 1e-9:
-        return np.zeros_like(values)
-    return (values - float(values.mean())) / spread
+def _similarities(mode: str, rec) -> dict[str, float]:
+    """Cosine per path that contributed; a blend is ranked on its query cosine."""
+    if mode == "blend":
+        return {"query": rec.similarity, "seed": rec.evidence["match"]["seed_similarity"]}
+    return {("seed" if mode == "similar" else "query"): rec.similarity}
 
 
 class Recommender:
@@ -175,6 +179,7 @@ class Recommender:
         filters: AttributeFilters = AttributeFilters(),
         k: int = 10,
         max_per_artist: int | None = None,
+        seed_neighborhood: int = SEED_NEIGHBORHOOD,
     ) -> Answer:
         query = (query or "").strip()
         if not query and not seed_id:
@@ -183,6 +188,10 @@ class Recommender:
             raise ValueError(f"query is longer than {MAX_QUERY_CHARS} characters")
         if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= MAX_K:
             raise ValueError(f"k must be an integer from 1 to {MAX_K}")
+        if (isinstance(seed_neighborhood, bool) or not isinstance(seed_neighborhood, int)
+                or not 1 <= seed_neighborhood <= MAX_NEIGHBORHOOD):
+            raise ValueError(
+                f"seed_neighborhood must be an integer from 1 to {MAX_NEIGHBORHOOD}")
         filters.validate()
         if seed_id:
             self.catalog.position_of(seed_id)  # 404 before any encoding work
@@ -190,23 +199,26 @@ class Recommender:
         # Retrieve a pool, then let the diversity rerank choose the final ``k``.
         pool_k = max(k, CANDIDATE_POOL)
         if query and seed_id:
-            return self._blend(query, seed_id, filters, k, pool_k, max_per_artist)
-        if seed_id:
+            mode = "blend"
+            out = explained_blend(self.catalog, self.encode(query), seed_id, query_text=query,
+                                  attributes=self.attributes, filters=filters, k=pool_k,
+                                  neighborhood=seed_neighborhood,
+                                  query_space=self.encoder.space, max_per_artist=max_per_artist)
+        elif seed_id:
+            mode = "similar"
             out = explained_similar(self.catalog, seed_id, attributes=self.attributes,
                                     filters=filters, k=pool_k, max_per_artist=max_per_artist)
-            path = "seed"
         else:
+            mode = "search"
             out = explained_search(self.catalog, self.encode(query), query_text=query,
                                    attributes=self.attributes, filters=filters, k=pool_k,
                                    query_space=self.encoder.space, max_per_artist=max_per_artist)
-            path = "query"
         results = [
             Ranked(r.track_id, self.catalog.metadata[r.track_id], r.similarity,
-                   {path: r.similarity}, short_reason(r.evidence), r.evidence)
+                   _similarities(mode, r), short_reason(r.evidence), r.evidence)
             for r in self._rerank(out.results, k)
         ]
-        return Answer("similar" if seed_id else "search", results,
-                      out.hidden_mismatch, out.hidden_unknown)
+        return Answer(mode, results, out.hidden_mismatch, out.hidden_unknown)
 
     def _rerank(self, pool: list, k: int) -> list:
         """Pick ``k`` of ``pool`` with MMR; similarity ranks and scores are untouched."""
@@ -218,77 +230,3 @@ class Recommender:
                 "similarity_rank": rank_of[r.track_id], "position": position}})
             for position, r in enumerate(picked, start=1)
         ]
-
-    def _blend(self, query, seed_id, filters, k, pool_k, max_per_artist) -> Answer:
-        """Query and seed together: sum of each path's z-scored cosine.
-
-        Raw cosines are not comparable across paths (text-to-audio scores sit near
-        0.1-0.35, audio-to-audio near 0.4-0.9), so each is standardised over the
-        catalog first, then summed with ``BLEND_WEIGHTS``.
-
-        Each result's ``evidence["match"]`` reports its blended rank and its rank on
-        each path alone, counted among the tracks that could be returned (filters
-        applied, seed excluded), so the explanation can say what put it there.
-        """
-        catalog = self.catalog
-        query_vector = self.encode(query)
-        q_scores = cosine_scores(query_vector, catalog.vectors)
-        s_scores = cosine_scores(catalog.vector_of(seed_id), catalog.vectors)
-        blended = (BLEND_WEIGHTS["query"] * _zscore(q_scores)
-                   + BLEND_WEIGHTS["seed"] * _zscore(s_scores))
-
-        excluded: frozenset[str] = frozenset()
-        hidden_mismatch = hidden_unknown = 0
-        if filters.active():
-            if self.attributes is None:
-                raise RecommenderError(
-                    "attribute filters need attributes; run "
-                    "'python -m recommendation_engine.attributes' first")
-            outcome = apply_filters(catalog.track_ids, self.attributes, filters)
-            excluded = outcome.excluded
-            hidden_mismatch = len(outcome.mismatched - {seed_id})
-            hidden_unknown = len(outcome.unknown - {seed_id})
-        pool = rank_by_score(catalog, blended, k=pool_k, exclude=excluded | {seed_id},
-                             max_per_artist=max_per_artist)
-        ranked = self._rerank(pool, k)
-
-        # Evidence for the chosen tracks, from each path's own explainer.
-        everyone = len(catalog)
-        q_ev = {r.track_id: r.evidence for r in explained_search(
-            catalog, query_vector, query_text=query, attributes=self.attributes,
-            filters=filters, k=everyone, query_space=self.encoder.space).results}
-        s_ev = {r.track_id: r.evidence for r in explained_similar(
-            catalog, seed_id, attributes=self.attributes, filters=filters, k=everyone).results}
-        position = {t: i for i, t in enumerate(catalog.track_ids)}
-        candidates = [t for t in catalog.track_ids if t not in excluded and t != seed_id]
-
-        def path_ranks(scores: np.ndarray) -> dict[str, int]:
-            order = sorted(candidates, key=lambda t: (-float(scores[position[t]]), t))
-            return {t: rank for rank, t in enumerate(order, start=1)}
-
-        q_rank, s_rank = path_ranks(q_scores), path_ranks(s_scores)
-        seed_title = str(catalog.metadata[seed_id].get("title", seed_id))
-
-        results = []
-        for rec in ranked:
-            q, s = q_ev.get(rec.track_id, {}), s_ev.get(rec.track_id, {})
-            evidence = {
-                "match": {"kind": "blend", "rank": rec.evidence["diversity"]["similarity_rank"],
-                          "of": len(candidates), "query": query,
-                          "query_rank": q_rank[rec.track_id], "seed_track_id": seed_id,
-                          "seed_title": seed_title, "seed_rank": s_rank[rec.track_id]},
-                # Attributes describe the track, not the path: take them from the query
-                # path (same filters), and seed agreement from the seed path.
-                **{key: q[key] for key in ("filters_passed", "query_agreement",
-                                           "estimates", "measured") if key in q},
-                **({"shared_with_seed": s["shared_with_seed"]} if "shared_with_seed" in s else {}),
-                "diversity": rec.evidence["diversity"],
-                "query": q, "seed": s,
-                "blend": {"method": "sum of z-scored cosines", "weights": BLEND_WEIGHTS},
-            }
-            why = short_reason(evidence)
-            i = position[rec.track_id]
-            results.append(Ranked(
-                rec.track_id, catalog.metadata[rec.track_id], rec.similarity,
-                {"query": float(q_scores[i]), "seed": float(s_scores[i])}, why, evidence))
-        return Answer("blend", results, hidden_mismatch, hidden_unknown)

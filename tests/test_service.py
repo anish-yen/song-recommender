@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from api.service import BLEND_WEIGHTS, Recommender, _zscore
+from api.service import MAX_NEIGHBORHOOD, Recommender
 from recommendation_engine.filters import AttributeFilters
 from recommendation_engine.similarity import cosine_scores
 
@@ -48,39 +48,39 @@ def test_seed_only_scores_are_seed_cosines_and_exclude_the_seed(rec, catalog):
         assert r.similarities == {"seed": pytest.approx(cos[r.track_id])}
 
 
-def test_both_together_score_is_the_weighted_sum_of_z_scores(rec, catalog):
-    answer = rec.recommend(query="toward a", seed_id="b", k=3)
-    q = cosine_scores(TOWARD_A, catalog.vectors)
-    s = cosine_scores(catalog.vector_of("b"), catalog.vectors)
-    blended = dict(zip(catalog.track_ids,
-                       BLEND_WEIGHTS["query"] * _zscore(q) + BLEND_WEIGHTS["seed"] * _zscore(s)))
-    cos_q, cos_s = dict(zip(catalog.track_ids, q)), dict(zip(catalog.track_ids, s))
+def test_both_together_rank_the_seeds_neighbourhood_by_the_query(rec, catalog):
+    """Seed d's two nearest are b and c; the query puts c first. a matches the query
+    best but is d's farthest track, so it is not eligible."""
+    answer = rec.recommend(query="toward a", seed_id="d", k=3, seed_neighborhood=2)
+    cos_q = cosines(catalog, TOWARD_A)
+    cos_s = cosines(catalog, catalog.vector_of("d"))
     assert answer.mode == "blend"
-    assert [r.track_id for r in answer.results] == ["c", "a", "d"]
+    assert [r.track_id for r in answer.results] == ["c", "b"]
     for r in answer.results:
-        assert r.score == pytest.approx(blended[r.track_id])
+        assert r.score == pytest.approx(cos_q[r.track_id])
         assert r.similarities == {"query": pytest.approx(cos_q[r.track_id]),
-                                  "seed": pytest.approx(cos_s[r.track_id])}
-        assert r.evidence["blend"]["weights"] == BLEND_WEIGHTS
+                                  "seed": pytest.approx(cos_s[r.track_id], abs=1e-4)}
 
 
-def test_blend_match_names_each_paths_own_rank(rec):
+def test_default_neighbourhood_covers_a_small_catalog(rec):
     answer = rec.recommend(query="toward a", seed_id="b", k=3)
-    # Ranks count only tracks that could be returned (the seed b is not one):
-    # query path a > c > d; seed path c > a = d, ties broken by track id.
-    by_id = {r.track_id: r.evidence["match"] for r in answer.results}
-    assert by_id["c"] == {"kind": "blend", "rank": 1, "of": 3, "query": "toward a",
-                          "query_rank": 2, "seed_track_id": "b", "seed_title": "Title b",
-                          "seed_rank": 1}
-    assert by_id["a"]["query_rank"] == 1
-    assert by_id["a"]["rank"] == 2
+    assert answer.results[0].track_id == "a"
+    assert sorted(r.track_id for r in answer.results) == ["a", "c", "d"]
 
 
-def test_blend_lifts_the_query_paths_attribute_evidence(rec):
-    answer = rec.recommend(query="toward a", seed_id="b", k=3)
-    first = answer.results[0].evidence  # c: genre jazz, energy 0.9, nothing else known
-    assert first["estimates"] == first["query"]["estimates"]
-    assert first["measured"] == first["query"]["measured"]
+def test_blend_match_names_the_word_rank_and_the_seed_rank(rec):
+    answer = rec.recommend(query="toward a", seed_id="d", k=3, seed_neighborhood=2)
+    assert answer.results[0].evidence["match"] == {
+        "kind": "blend", "rank": 1, "of": 2, "query": "toward a", "similarity": 0.7071,
+        "seed_track_id": "d", "seed_title": "Title d", "seed_rank": 2, "seed_of": 3,
+        "seed_similarity": -0.7071,
+    }
+
+
+@pytest.mark.parametrize("size", [0, -5, True, 2.5, MAX_NEIGHBORHOOD + 1])
+def test_neighbourhood_size_is_validated(rec, size):
+    with pytest.raises(ValueError, match="seed_neighborhood"):
+        rec.recommend(query="toward a", seed_id="b", seed_neighborhood=size)
 
 
 def test_blend_hides_filtered_tracks_and_never_returns_the_seed(rec):

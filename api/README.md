@@ -33,10 +33,11 @@ If the index is missing, the service still starts and answers `503` with the rea
 | `GET /health` | catalog size, embedding space, whether attributes are loaded |
 
 **Which path runs.** Query only → mood search. Seed only → similar songs (seed excluded).
-Both → **blend**: each path's cosine is z-scored over the catalog and the two are summed.
-Raw cosines are not comparable across paths (text→audio ≈ 0.1–0.35, audio→audio ≈ 0.4–0.9),
-which is why they are standardised first. The weights live in `service.BLEND_WEIGHTS`; equal
-weights are a starting guess, not tuned (on FMA-small they let the seed dominate).
+Both → **blend**: the seed's `seed_neighborhood` nearest tracks (default 200, after filters)
+are ranked by how closely they match the words, so every result sounds like the seed and is
+the best match for the words among those. A catalog-wide sum of z-scored cosines (the first
+version) let in tracks that matched neither: on FMA-small the median worst seed rank in a
+top 10 was 1,421 of 7,992; with a 200-track neighbourhood it cannot exceed 200.
 
 **Diversity rerank.** Every path retrieves `max(k, 50)` candidates (after filters and the artist
 cap), then MMR (`recommendation_engine/diversity.py`) picks `k`, trading relevance against
@@ -46,6 +47,7 @@ records each result's `similarity_rank` and final `position`.
 
 **Seed.** `{"providerId": "<track_id>"}` from the picker, or `{"title": ...}`, which must match
 exactly one catalog title (otherwise 404, "pick the seed from the suggestions").
+`seed_neighborhood` (1-2000, default 200) applies only when both a query and a seed are sent.
 
 **Filters.** `vocals`, `genre`, `mood`, `energy`, `tempo_min`, `tempo_max`; `""` means "any".
 Filters apply **before** the top-`k` cut, so a filter never shrinks a list that had other
@@ -72,11 +74,11 @@ having no estimate. `/recommendations` caps results at 2 per artist unless
 }
 ```
 
-`score` is what the list was ranked on: a cosine in `[-1, 1]` for one path, a z-score sum
-for a blend. **It is a ranking score, not a percentage** — order by it, never display it as
+`score` is what the list was ranked on: a cosine in `[-1, 1]` — for a blend, the query
+cosine within the seed's neighbourhood. **It is a ranking score, not a percentage** — order by it, never display it as
 "35% match". `why` is built only from the actual match, filters that kept the track, and
 labelled model estimates/measurements (see `recommendation_engine/evidence.py`): the strongest
-true reason, the rank the similarity gave the track (both path ranks for a blend), "chosen for
+true reason, the rank the similarity gave the track (for a blend, its rank for the words and its rank by closeness to the seed), "chosen for
 variety" when the rerank moved it above closer matches, then its own known attributes.
 Attributes the track does not have are never mentioned. `evidence`
 is the full structure behind it, for a debug view.

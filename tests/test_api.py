@@ -68,23 +68,29 @@ class TestRecommendationsContract:
         response = client.post("/recommendations", json={"seed": {"title": "title a"}})
         assert ids(response) == ["c", "b", "d"]
 
-    def test_query_and_seed_blend_z_scored_cosines(self, client):
-        """c sits between the query (a's direction) and seed b, so it wins the blend."""
-        response = client.post("/recommendations",
-                               json={"query": "toward a", "seed": {"providerId": "b"}})
+    def test_query_and_seed_rank_the_seeds_neighbourhood(self, client):
+        response = client.post("/recommendations", json={
+            "query": "toward a", "seed": {"providerId": "d"}, "seed_neighborhood": 2})
         body = response.json()
         assert body["mode"] == "blend"
-        assert ids(response) == ["c", "a", "d"]
+        assert ids(response) == ["c", "b"]
         first = body["results"][0]
         assert first["similarities"] == {"query": pytest.approx(0.7071, abs=1e-4),
-                                         "seed": pytest.approx(0.7071, abs=1e-4)}
-        assert {"query", "seed", "blend", "diversity"} <= set(first["evidence"])
+                                         "seed": pytest.approx(-0.7071, abs=1e-4)}
+        assert {"match", "diversity"} <= set(first["evidence"])
+        assert not {"blend", "query", "seed"} & set(first["evidence"])
 
-    def test_blend_why_names_both_contributions(self, client):
-        body = client.post("/recommendations",
-                           json={"query": "toward a", "seed": {"providerId": "b"}}).json()
-        why = body["results"][0]["why"]
-        assert '#2 for "toward a" and #1 closest to Title b (equal weight)' in why
+    def test_blend_why_names_the_word_rank_and_the_seed_rank(self, client):
+        body = client.post("/recommendations", json={
+            "query": "toward a", "seed": {"providerId": "d"}, "seed_neighborhood": 2}).json()
+        assert '#1 for "toward a" among the 2 songs closest to Title d (#2 closest)' in \
+            body["results"][0]["why"]
+
+    @pytest.mark.parametrize("size", [0, 2001, "many"])
+    def test_bad_neighbourhood_is_422(self, client, size):
+        response = client.post("/recommendations", json={
+            "query": "toward a", "seed": {"providerId": "d"}, "seed_neighborhood": size})
+        assert response.status_code == 422
 
     def test_default_artist_cap_applies(self, catalog):
         crowded = dataclasses.replace(catalog, metadata={

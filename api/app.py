@@ -32,7 +32,15 @@ from recommendation_engine.errors import (
 )
 from recommendation_engine.filters import AttributeFilters
 
-from .service import MAX_K, MAX_QUERY_CHARS, Answer, Ranked, Recommender
+from .service import (
+    MAX_K,
+    MAX_NEIGHBORHOOD,
+    MAX_QUERY_CHARS,
+    SEED_NEIGHBORHOOD,
+    Answer,
+    Ranked,
+    Recommender,
+)
 
 #: Artist cap applied by the product endpoint when the caller does not choose one.
 DEFAULT_MAX_PER_ARTIST = 2
@@ -79,6 +87,8 @@ class RecommendationRequest(BaseModel):
     filters: Filters = Filters()
     k: int = Field(default=10, ge=1, le=MAX_K)
     max_per_artist: int | None = Field(default=DEFAULT_MAX_PER_ARTIST, ge=1)
+    #: Combined search only: how many of the seed's nearest tracks the words rank.
+    seed_neighborhood: int = Field(default=SEED_NEIGHBORHOOD, ge=1, le=MAX_NEIGHBORHOOD)
 
 
 def _status_for(exc: Exception) -> int:
@@ -226,7 +236,8 @@ def create_app(recommender: Recommender | None = None) -> FastAPI:
             seed_id = call(resolve_seed, rec, body.seed)
         answer = call(rec.recommend, query=body.query, seed_id=seed_id,
                       filters=body.filters.engine(), k=body.k,
-                      max_per_artist=body.max_per_artist)
+                      max_per_artist=body.max_per_artist,
+                      seed_neighborhood=body.seed_neighborhood)
         return answer_json(request, rec, answer, started)
 
     return app
