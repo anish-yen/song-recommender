@@ -16,6 +16,7 @@ from recommendation_engine.evidence import (
     explained_blend,
     explained_search,
     explained_similar,
+    list_reasons,
     query_terms,
     short_reason,
     summarize,
@@ -402,3 +403,74 @@ class TestAgreement:
     def test_rejects_tracks_missing_from_the_index(self):
         with pytest.raises(ValueError, match="ghost"):
             compare_with_labels(ATTRS, {"ghost": {"vocals": "vocal"}})
+
+
+def clauses(line):
+    return set(line.split(" · "))
+
+
+class TestListReasons:
+    def test_a_clause_every_result_shares_moves_to_the_summary(self, catalog):
+        out = explained_search(catalog, QUERY, query_text="q", attributes=ATTRS,
+                               filters=AttributeFilters(mood="calm"), k=4)
+        reasons = list_reasons([r.evidence for r in out.results])
+        assert ids(out) == ["a", "b"]
+        assert reasons.summary == (
+            'Ranked by how closely each song sounds like "q" · all 2: calm mood (model estimate)')
+        assert reasons.lines == [
+            "#1 of 2 by sound · estimated vocal, jazz · "
+            "120 BPM, low energy for this catalog (measured)",
+            "#2 of 2 by sound · estimated instrumental · "
+            "124 BPM, medium energy for this catalog (measured)",
+        ]
+
+    def test_seed_lists_name_the_seed_once(self, catalog):
+        out = explained_similar(catalog, "a", attributes=ATTRS,
+                                filters=AttributeFilters(vocals="instrumental"), k=4)
+        reasons = list_reasons([r.evidence for r in out.results])
+        assert ids(out) == ["b", "d"]
+        assert reasons.summary == (
+            "Ranked by how close each song sounds to Title a · all 2: "
+            "instrumental (model estimate)")
+        assert reasons.lines[0].startswith("#1 of 2 closest in sound · ")
+        assert all("Title a" not in line for line in reasons.lines)
+
+    def test_blend_summary_states_how_the_list_was_built(self, catalog):
+        out = explained_blend(catalog, QUERY, "d", query_text="q", attributes=ATTRS,
+                              neighborhood=2)
+        reasons = list_reasons([r.evidence for r in out.results])
+        assert reasons.summary.startswith(
+            'The 2 songs that sound closest to Title d, ranked by how closely each '
+            'sounds like "q"')
+        assert reasons.lines[0].startswith("#1 for your words, #2 closest to the seed")
+
+    @pytest.mark.parametrize("make", [
+        lambda cat: explained_search(cat, QUERY, query_text="calm", attributes=ATTRS, k=4),
+        lambda cat: explained_search(cat, QUERY, query_text="q", attributes=ATTRS,
+                                     filters=AttributeFilters(vocals="instrumental"), k=4),
+        lambda cat: explained_similar(cat, "a", attributes=ATTRS, k=3),
+        lambda cat: explained_blend(cat, QUERY, "d", query_text="calm", attributes=ATTRS),
+    ])
+    def test_no_clause_repeats_on_every_line(self, catalog, make):
+        lines = list_reasons([r.evidence for r in make(catalog).results]).lines
+        assert len(lines) >= 2
+        assert not set.intersection(*(clauses(line) for line in lines))
+
+    def test_the_summary_never_claims_what_one_result_lacks(self, catalog):
+        # c has no vocals estimate, so "instrumental"/"vocal" cannot be common.
+        out = explained_search(catalog, QUERY, query_text="q", attributes=ATTRS, k=4)
+        summary = list_reasons([r.evidence for r in out.results]).summary
+        assert summary == 'Ranked by how closely each song sounds like "q"'
+
+    def test_one_result_keeps_everything_on_its_own_line(self, catalog):
+        out = explained_search(catalog, QUERY, query_text="q", attributes=ATTRS,
+                               filters=AttributeFilters(vocals="instrumental"), k=1)
+        reasons = list_reasons([out.results[0].evidence])
+        assert reasons.summary == 'Ranked by how closely each song sounds like "q"'
+        assert reasons.lines == ["Instrumental (model estimate) · #1 of 2 by sound · "
+                                 "estimated calm · 124 BPM, medium energy for this catalog "
+                                 "(measured)"]
+
+    def test_empty_list(self):
+        reasons = list_reasons([])
+        assert (reasons.summary, reasons.lines) == ("", [])

@@ -422,74 +422,153 @@ def _capitalize(text: str) -> str:
     return text[:1].upper() + text[1:]
 
 
-def _anchor(match: dict[str, object]) -> str:
-    """The actual ranking contribution: where the similarity put this track."""
-    if match["kind"] == "query":
-        return f"#{match['rank']} of {match['of']:,} for \"{match['query']}\""
-    if match["kind"] == "seed":
-        return f"#{match['rank']} of {match['of']:,} closest in sound to {match['seed_title']}"
-    return (f"#{match['rank']} for \"{match['query']}\" among the {match['of']:,} songs "
-            f"closest to {match['seed_title']} (#{match['seed_rank']} closest)")
+@dataclasses.dataclass(frozen=True)
+class _Fact:
+    """One clause a why line may state. Equal facts read identically."""
+
+    group: str  # "filter" | "agree" | "shared_est" | "shared_meas" | "est" | "meas"
+    text: str
 
 
-def _lead(evidence: dict[str, object]) -> tuple[str | None, set[str]]:
-    """The strongest true statement, and which attributes it already names.
+def _estimate_values(est: dict[str, object]) -> list[str]:
+    return [est[k] for k in ("vocals", "genre") if k in est] + list(est.get("mood", []))
 
-    Priority: filters the user applied that kept the track; search words the
-    tagger agrees with; attributes a similar song shares with its seed.
+
+def _facts(evidence: dict[str, object]) -> list[_Fact]:
+    """Every clause the evidence supports, one atomic fact each, in display order.
+
+    The lead is the strongest true statement: filters that kept the track, else
+    search words the tagger agrees with, else what a similar song shares with its
+    seed. The track's own known attributes follow, minus any the lead already named.
     """
+    facts: list[_Fact] = []
+    named: set[str] = set()
     if "filters_passed" in evidence:
-        entries = evidence["filters_passed"]
-        named = {"tempo_bpm" if e["attribute"] == "tempo" else e["attribute"] for e in entries}
-        return ", ".join(_describe_filter(e) for e in entries), named
-    if "query_agreement" in evidence:
-        terms = evidence["query_agreement"]["terms"]
-        return (f"matches {', '.join(_describe_term(t) for t in terms)} in your search "
-                "(model estimate)", {t["attribute"] for t in terms})
-    shared = evidence.get("shared_with_seed")
-    if shared:
-        parts, named = [], set()
-        if "estimates" in shared:
-            parts.append("both " + ", ".join(_describe_estimates(shared["estimates"]))
-                         + " (model estimates)")
-            named |= set(shared["estimates"]) - {"kind"}
+        for entry in evidence["filters_passed"]:
+            facts.append(_Fact("filter", _describe_filter(entry)))
+            named.add("tempo_bpm" if entry["attribute"] == "tempo" else entry["attribute"])
+    elif "query_agreement" in evidence:
+        for term in evidence["query_agreement"]["terms"]:
+            facts.append(_Fact("agree", _describe_term(term)))
+            named.add(term["attribute"])
+    elif evidence.get("shared_with_seed"):
+        shared = evidence["shared_with_seed"]
+        estimates = shared.get("estimates", {})
+        facts += [_Fact("shared_est", value) for value in _estimate_values(estimates)]
+        named |= set(estimates) - {"kind"}
         measured = shared.get("measured", {})
         if "tempo_bpm" in measured:
-            parts.append("similar tempo")
+            facts.append(_Fact("shared_meas", "similar tempo"))
             named.add("tempo_bpm")
         if "energy" in measured:
-            parts.append(f"both {measured['energy']} energy")
+            facts.append(_Fact("shared_meas", f"both {measured['energy']} energy"))
             named.add("energy")
-        return ", ".join(parts), named
-    return None, set()
-
-
-def _own_facts(evidence: dict[str, object], skip: set[str]) -> list[str]:
-    """This track's known attributes not already stated; unknown ones never appear."""
-    est = {k: v for k, v in evidence.get("estimates", {}).items() if k != "kind" and k not in skip}
-    meas = {k: v for k, v in evidence.get("measured", {}).items() if k != "kind" and k not in skip}
-    facts = []
-    if _describe_estimates(est):
-        facts.append("estimated " + ", ".join(_describe_estimates(est)))
-    if _describe_measured(meas):
-        facts.append(", ".join(_describe_measured(meas)) + " (measured)")
+    est = {k: v for k, v in evidence.get("estimates", {}).items() if k != "kind" and k not in named}
+    facts += [_Fact("est", value) for value in _estimate_values(est)]
+    meas = {k: v for k, v in evidence.get("measured", {}).items() if k != "kind" and k not in named}
+    facts += [_Fact("meas", text) for text in _describe_measured(meas)]
     return facts
 
 
-def short_reason(evidence: dict[str, object]) -> str:
-    """One specific line per result, every clause a measured or estimated fact.
+def _render(facts: list[_Fact], anchor: str | None = None, moved: bool = False) -> list[str]:
+    """Clauses in reading order: lead, anchor, variety note, estimates, measurements."""
+    def texts(group: str) -> list[str]:
+        return [f.text for f in facts if f.group == group]
 
-    1. the lead: filters that kept the track, else search words the tagger agrees
-       with, else attributes shared with the seed;
-    2. the anchor: the rank the similarity gave this track (both ranks for a blend),
-       always present because it is the actual ranking criterion;
+    lead = []
+    if texts("filter"):
+        lead.append(", ".join(texts("filter")))
+    if texts("agree"):
+        lead.append(f"matches {', '.join(texts('agree'))} in your search (model estimate)")
+    if texts("shared_est"):
+        lead.append("both " + ", ".join(texts("shared_est")) + " (model estimates)")
+    lead += texts("shared_meas")
+    parts = [", ".join(lead)] if lead else []
+    if anchor:
+        parts.append(anchor)
+    if moved:
+        parts.append("chosen for variety")
+    if texts("est"):
+        parts.append("estimated " + ", ".join(texts("est")))
+    if texts("meas"):
+        parts.append(", ".join(texts("meas")) + " (measured)")
+    return parts
+
+
+def _moved(evidence: dict[str, object]) -> bool:
+    """True when the diversity rerank placed this track above closer matches."""
+    moved = evidence.get("diversity")
+    return bool(moved) and moved["position"] < moved["similarity_rank"]
+
+
+def _anchor(match: dict[str, object], *, compact: bool = False) -> str:
+    """The actual ranking contribution: where the similarity put this track.
+
+    ``compact`` leaves out what a list summary already says (the query, the seed).
+    """
+    rank, of = match["rank"], match["of"]
+    if match["kind"] == "query":
+        return f"#{rank} of {of:,} by sound" if compact else f"#{rank} of {of:,} for \"{match['query']}\""
+    if match["kind"] == "seed":
+        tail = "" if compact else f" to {match['seed_title']}"
+        return f"#{rank} of {of:,} closest in sound{tail}"
+    if compact:
+        return f"#{rank} for your words, #{match['seed_rank']} closest to the seed"
+    return (f"#{rank} for \"{match['query']}\" among the {of:,} songs "
+            f"closest to {match['seed_title']} (#{match['seed_rank']} closest)")
+
+
+def _context(match: dict[str, object]) -> str:
+    """What every result in a list was ranked on: the opening of its summary."""
+    if match["kind"] == "query":
+        return f"Ranked by how closely each song sounds like \"{match['query']}\""
+    if match["kind"] == "seed":
+        return f"Ranked by how close each song sounds to {match['seed_title']}"
+    return (f"The {match['of']:,} songs that sound closest to {match['seed_title']}, "
+            f"ranked by how closely each sounds like \"{match['query']}\"")
+
+
+def short_reason(evidence: dict[str, object]) -> str:
+    """One specific line for a single result, every clause a measured or estimated fact.
+
+    1. the lead (see ``_facts``);
+    2. the anchor: the rank the similarity gave this track, always present because
+       it is the actual ranking criterion;
     3. "chosen for variety" when the diversity rerank moved it above closer matches;
     4. the track's own known attributes, estimates and measurements labelled apart.
     """
-    lead, named = _lead(evidence)
-    parts = [p for p in (lead, _anchor(evidence["match"])) if p]
-    moved = evidence.get("diversity")
-    if moved and moved["position"] < moved["similarity_rank"]:
-        parts.append("chosen for variety")
-    parts += _own_facts(evidence, named)
+    parts = _render(_facts(evidence), _anchor(evidence["match"]), _moved(evidence))
     return _capitalize(" · ".join(parts))
+
+
+@dataclasses.dataclass(frozen=True)
+class ListReasons:
+    #: What the list was ranked on, plus every fact all results share.
+    summary: str
+    #: One line per result, in order, with the shared facts left out.
+    lines: list[str]
+
+
+def list_reasons(evidences: list[dict[str, object]]) -> ListReasons:
+    """Why lines for a whole result list, so no line repeats what all of them say.
+
+    A fact true of every result ("all 10: high energy (measured)") is stated once
+    in the summary; each line keeps its rank and what sets it apart. A single
+    result keeps everything on its own line.
+    """
+    if not evidences:
+        return ListReasons("", [])
+    facts = [_facts(e) for e in evidences]
+    common: set[_Fact] = set()
+    if len(facts) > 1:
+        common = set(facts[0]).intersection(*facts[1:])
+    summary = _context(evidences[0]["match"])
+    shared = [f for f in facts[0] if f in common]
+    if shared:
+        summary += f" · all {len(evidences)}: " + " · ".join(_render(shared))
+    lines = [
+        _capitalize(" · ".join(_render([f for f in own if f not in common],
+                                       _anchor(e["match"], compact=True), _moved(e))))
+        for own, e in zip(facts, evidences)
+    ]
+    return ListReasons(_capitalize(summary), lines)

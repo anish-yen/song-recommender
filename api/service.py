@@ -22,7 +22,7 @@ from recommendation_engine.evidence import (
     explained_blend,
     explained_search,
     explained_similar,
-    short_reason,
+    list_reasons,
     track_estimates,
     track_measurements,
 )
@@ -64,6 +64,8 @@ class Answer:
     results: list[Ranked]
     hidden_mismatch: int = 0
     hidden_unknown: int = 0
+    #: What the list was ranked on and what every result shares (``list_reasons``).
+    summary: str = ""
 
 
 def _similarities(mode: str, rec) -> dict[str, float]:
@@ -213,12 +215,15 @@ class Recommender:
             out = explained_search(self.catalog, self.encode(query), query_text=query,
                                    attributes=self.attributes, filters=filters, k=pool_k,
                                    query_space=self.encoder.space, max_per_artist=max_per_artist)
+        picked = self._rerank(out.results, k)
+        reasons = list_reasons([r.evidence for r in picked])
         results = [
             Ranked(r.track_id, self.catalog.metadata[r.track_id], r.similarity,
-                   _similarities(mode, r), short_reason(r.evidence), r.evidence)
-            for r in self._rerank(out.results, k)
+                   _similarities(mode, r), line, r.evidence)
+            for r, line in zip(picked, reasons.lines)
         ]
-        return Answer(mode, results, out.hidden_mismatch, out.hidden_unknown)
+        return Answer(mode, results, out.hidden_mismatch, out.hidden_unknown,
+                      summary=reasons.summary)
 
     def _rerank(self, pool: list, k: int) -> list:
         """Pick ``k`` of ``pool`` with MMR; similarity ranks and scores are untouched."""

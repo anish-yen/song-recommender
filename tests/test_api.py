@@ -22,7 +22,7 @@ from .conftest import SPACE_4D, make_catalog
 from .test_evidence import ATTRS
 
 RESULT_KEYS = {"providerId", "title", "artist", "album", "coverArtUrl", "providerUrl",
-               "previewUrl", "source", "license", "why", "score", "similarities", "evidence"}
+               "previewUrl", "source", "license", "why", "details", "score", "similarities", "evidence"}
 
 
 class StubEncoder:
@@ -83,8 +83,20 @@ class TestRecommendationsContract:
     def test_blend_why_names_the_word_rank_and_the_seed_rank(self, client):
         body = client.post("/recommendations", json={
             "query": "toward a", "seed": {"providerId": "d"}, "seed_neighborhood": 2}).json()
-        assert '#1 for "toward a" among the 2 songs closest to Title d (#2 closest)' in \
-            body["results"][0]["why"]
+        assert body["summary"].startswith(
+            'The 2 songs that sound closest to Title d, ranked by how closely each '
+            'sounds like "toward a"')
+        assert body["results"][0]["why"].startswith("#1 for your words, #2 closest to the seed")
+
+    def test_details_give_the_full_wording(self, client):
+        first = client.post("/recommendations", json={"query": "toward a"}).json()["results"][0]
+        assert first["details"][0] == 'Why: closest sound match to "toward a" (rank 1 of 4)'
+        assert "Model estimates: vocal · jazz · calm, sad" in first["details"]
+
+    def test_design_doc_routes_carry_a_summary_too(self, client):
+        assert client.post("/search", json={"query": "toward a"}).json()["summary"]
+        assert client.get("/similar/a").json()["summary"].startswith(
+            "Ranked by how close each song sounds to Title a")
 
     @pytest.mark.parametrize("size", [0, 2001, "many"])
     def test_bad_neighbourhood_is_422(self, client, size):
@@ -107,7 +119,8 @@ class TestRecommendationsContract:
         assert ids(response) == ["b", "d"]
         # a is vocal (mismatch); c's vocals estimate is unknown.
         assert body["hidden"] == {"mismatch": 1, "unknown": 1}
-        assert body["results"][0]["why"].startswith("Instrumental (model estimate)")
+        assert body["summary"].endswith("all 2: instrumental (model estimate)")
+        assert all("nstrumental (model estimate)" not in r["why"] for r in body["results"])
 
 
 class TestDiscoverPagePayload:

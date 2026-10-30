@@ -30,6 +30,7 @@ from recommendation_engine.errors import (
     RecommenderError,
     UnknownTrackError,
 )
+from recommendation_engine.evidence import summarize
 from recommendation_engine.filters import AttributeFilters
 
 from .service import (
@@ -156,6 +157,7 @@ def create_app(recommender: Recommender | None = None) -> FastAPI:
             "source": meta.get("source"),
             "license": meta.get("license"),
             "why": item.why,
+            "details": summarize(item.evidence),
             "score": round(item.score, 4),
             "similarities": {k: round(v, 4) for k, v in item.similarities.items()},
             "evidence": item.evidence,
@@ -165,6 +167,7 @@ def create_app(recommender: Recommender | None = None) -> FastAPI:
         return {
             "queryId": uuid.uuid4().hex,
             "mode": answer.mode,
+            "summary": answer.summary,
             "results": [result_json(request, rec, r) for r in answer.results],
             "hidden": {"mismatch": answer.hidden_mismatch, "unknown": answer.hidden_unknown},
             "elapsedMs": round((time.perf_counter() - started) * 1000, 1),

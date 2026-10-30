@@ -60,6 +60,7 @@ having no estimate. `/recommendations` caps results at 2 per artist unless
 ```json
 {
   "queryId": "8f1c…", "mode": "search | similar | blend", "elapsedMs": 15.4,
+  "summary": "Ranked by how closely each song sounds like \"…\" · all 10: …",
   "hidden": { "mismatch": 0, "unknown": 0 },
   "results": [{
     "providerId": "fma-000002", "title": "Food", "artist": "AWOL",
@@ -67,7 +68,8 @@ having no estimate. `/recommendations` caps results at 2 per artist unless
     "providerUrl": "http://freemusicarchive.org/music/AWOL/…",
     "previewUrl": "http://localhost:8000/audio/fma-000002",
     "source": "FMA …; genre_top=Hip-Hop", "license": "Attribution-NonCommercial-ShareAlike…",
-    "why": "Matches \"hip hop\" in your search (model estimate) · #1 of 7,993 for \"…\" · estimated vocal · 92 BPM, high energy for this catalog (measured)",
+    "why": "#1 of 7,993 by sound · estimated vocal · 92 BPM, high energy for this catalog (measured)",
+    "details": ["Why: closest sound match to \"…\" (rank 1 of 7,993)", "Model estimates: vocal · hip hop", "Measured: 92 BPM · high energy for this catalog"],
     "score": 0.35, "similarities": { "query": 0.35 },
     "evidence": { "match": { … }, "estimates": { … }, "measured": { … } }
   }]
@@ -82,6 +84,8 @@ true reason, the rank the similarity gave the track (for a blend, its rank for t
 variety" when the rerank moved it above closer matches, then its own known attributes.
 Attributes the track does not have are never mentioned. `evidence`
 is the full structure behind it, for a debug view.
+
+`summary` states once what the list was ranked on and every fact all results share; each `why` then keeps only what sets its track apart. `details` is the full per-result wording for a 'Why this song?' view.
 
 ## Errors
 
