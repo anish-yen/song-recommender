@@ -15,13 +15,19 @@ Rules, from the project's README:
    found, ``shared_with_seed`` when a similar song shares the seed's attributes.
    Both come from AST and measurement, not from the CLAP search embedding.
 4. Model estimates (vocals, genre, mood; ``kind: ast-audioset``) are worded as
-   estimates. Measurements (tempo, energy; ``kind: measured``) are stated as facts.
+   estimates. Energy (``kind: measured``) is stated as a within-catalog percentile.
+   Tempo is stored with the measurements but worded as an approximate beat-tracker
+   estimate: on FMA-small about 1 in 6 calm or ambient tracks reads double time.
    Unknown values are omitted, never guessed.
+5. Word associations (``sound_match``) score each search word alone with the same
+   audio model that ranked the list. They are labelled as associations: the full
+   query is one embedding, so they do not add up to its score.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import math
 import re
 
 import numpy as np
@@ -30,7 +36,7 @@ from .attributes import ESTIMATE_KIND, LABELS, MEASURED_KIND
 from .config import EmbeddingSpace
 from .errors import RecommenderError
 from .filters import AttributeFilters, FilterOutcome, apply_filters, energy_band
-from .similarity import Catalog, Recommendation, search, similar_to
+from .similarity import Catalog, Recommendation, cosine_scores, search, similar_to
 
 #: Two tempos within this fraction of the seed's count as "similar tempo".
 TEMPO_CLOSE = 0.08
@@ -54,6 +60,17 @@ SYNONYMS: dict[str, tuple[str, str]] = {
 #: vocals" must not claim agreement with vocal tracks.
 NEGATIONS = frozenset({"no", "not", "without", "non", "never"})
 NEGATION_WINDOW = 3
+
+#: Word associations: each content word of a search, scored alone against every
+#: track by the same audio model that ranked the list. They show which words a track
+#: leans on; they are associations, not a decomposition of the full-query score.
+SOUND_KIND = "clap-text-audio"
+MAX_SOUND_TERMS = 4
+STOPWORDS = frozenset({
+    "a", "an", "the", "and", "or", "with", "for", "of", "to", "in", "on", "at", "my", "me",
+    "some", "something", "that", "this", "is", "it", "like", "music", "song", "songs",
+    "track", "tracks", "playlist", "vibe", "vibes",
+})
 
 
 def _vocabulary() -> dict[str, tuple[str, str]]:
@@ -84,6 +101,56 @@ def query_terms(query: str) -> list[dict[str, str]]:
         term = "hip hop" if word == "hiphop" else word
         found.append({"term": term, "attribute": attribute, "value": value})
     return found
+
+
+def search_terms(query: str) -> list[str]:
+    """Content words of a search, in order, for word associations.
+
+    Stopwords and negated words are dropped ("without heavy vocals" names nothing to
+    match). Fewer than two words would only repeat the query itself, so they give
+    ``[]``.
+    """
+    text = re.sub(r"\bhip[\s-]+hop\b", "hiphop", query.lower())
+    words = re.findall(r"[a-z&]+", text)
+    terms: list[str] = []
+    for i, word in enumerate(words):
+        if word in STOPWORDS or word in NEGATIONS:
+            continue
+        if NEGATIONS & set(words[max(0, i - NEGATION_WINDOW) : i]):
+            continue
+        term = "hip hop" if word == "hiphop" else word
+        if term not in terms:
+            terms.append(term)
+    terms = terms[:MAX_SOUND_TERMS]
+    return terms if len(terms) >= 2 else []
+
+
+def sound_match(
+    catalog: Catalog,
+    term_vectors: dict[str, np.ndarray],
+    track_ids: list[str],
+) -> dict[str, dict[str, object]]:
+    """Each track's standing for each search word alone, as a catalog percentage.
+
+    ``top_percent`` is the share of the catalog scoring strictly higher for that
+    word, so 0.0 means no track matches the word better. Terms are listed best
+    first; ties keep ``term_vectors`` order.
+    """
+    n = len(catalog)
+    scored = []
+    for term, vector in term_vectors.items():
+        scores = cosine_scores(vector, catalog.vectors)
+        scored.append((term, scores, np.sort(scores)))
+    out: dict[str, dict[str, object]] = {}
+    for track_id in track_ids:
+        i = catalog.position_of(track_id)
+        terms = []
+        for term, scores, ordered in scored:
+            higher = n - int(np.searchsorted(ordered, scores[i], side="right"))
+            terms.append({"term": term, "top_percent": round(100.0 * higher / n, 1)})
+        terms.sort(key=lambda t: t["top_percent"])
+        out[track_id] = {"kind": SOUND_KIND, "terms": terms}
+    return out
 
 
 def _agrees(term: dict[str, str], estimates: dict[str, object]) -> bool:
@@ -162,7 +229,8 @@ def shared_with_seed(
             shared_meas["tempo_bpm"] = [a, b]
     if ("energy" in seed_meas and "energy" in meas
             and seed_meas["energy"]["band"] == meas["energy"]["band"]):
-        shared_meas["energy"] = meas["energy"]["band"]
+        shared_meas["energy"] = {**meas["energy"],
+                                 "seed_percentile": seed_meas["energy"]["percentile"]}
     shared: dict[str, object] = {}
     if shared_est:
         shared["estimates"] = {"kind": ESTIMATE_KIND, **shared_est}
@@ -347,7 +415,7 @@ def _describe_filter(entry: dict[str, object]) -> str:
             span = f"at least {low:g} BPM"
         else:
             span = f"at most {high:g} BPM"
-        return f"{span} (measured {entry['bpm']:.0f})"
+        return f"{span} (beat-tracker estimate ~{entry['bpm']:.0f})"
     if name == "energy":
         return f"{value} energy (measured)"
     if name == "mood":
@@ -362,19 +430,40 @@ def _describe_estimates(est: dict[str, object]) -> list[str]:
     return parts
 
 
+def _ordinal(n: int) -> str:
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _percentile(value: float) -> str:
+    return _ordinal(round(value * 100))
+
+
+def _describe_energy(energy: dict[str, object]) -> str:
+    """Energy is a within-catalog percentile; shared energy compares it to the seed's."""
+    if "seed_percentile" in energy:
+        return (f"both {energy['band']} energy ({_percentile(energy['percentile'])} vs seed "
+                f"{_percentile(energy['seed_percentile'])} percentile)")
+    return f"{energy['band']} energy, {_percentile(energy['percentile'])} percentile"
+
+
+def _describe_tempo(tempo) -> str:
+    """Tempo comes from a beat tracker that can read half or double time: approximate."""
+    if isinstance(tempo, list):
+        seed, result = tempo
+        return f"similar tempo (~{result:.0f} vs seed ~{seed:.0f} BPM, beat-tracker estimate)"
+    return f"~{tempo:.0f} BPM"
+
+
 def _describe_measured(meas: dict[str, object]) -> list[str]:
-    parts = []
-    if "tempo_bpm" in meas:
-        tempo = meas["tempo_bpm"]
-        if isinstance(tempo, list):
-            parts.append(f"similar tempo ({tempo[0]:.0f} vs {tempo[1]:.0f} BPM)")
-        else:
-            parts.append(f"{tempo:.0f} BPM")
-    if "energy" in meas:
-        energy = meas["energy"]
-        band = energy["band"] if isinstance(energy, dict) else energy
-        parts.append(f"{band} energy for this catalog")
-    return parts
+    """Measured facts other than tempo, which is worded as an estimate."""
+    return [_describe_energy(meas["energy"])] if "energy" in meas else []
+
+
+def _describe_words(sound: dict[str, object]) -> list[str]:
+    """Word associations, rounded up so a track is never claimed better than it is."""
+    return [f"\"{t['term']}\" top {max(1, math.ceil(t['top_percent']))}%"
+            for t in sound["terms"]]
 
 
 def summarize(evidence: dict[str, object]) -> list[str]:
@@ -393,6 +482,9 @@ def summarize(evidence: dict[str, object]) -> list[str]:
             _describe_filter(e) for e in evidence["filters_passed"]
         )
     lines = [f"Why: {why}"]
+    if "sound_match" in evidence:
+        lines.append("Word associations (audio model, each word scored alone; not the "
+                     "full-query score): " + " · ".join(_describe_words(evidence["sound_match"])))
     if "query_agreement" in evidence:
         lines.append("Agrees with your search: " + ", ".join(
             _describe_term(t) for t in evidence["query_agreement"]["terms"]
@@ -401,14 +493,19 @@ def summarize(evidence: dict[str, object]) -> list[str]:
     parts = []
     if "estimates" in shared:
         parts.append(", ".join(_describe_estimates(shared["estimates"])) + " (model estimates)")
-    if "measured" in shared:
+    if _describe_measured(shared.get("measured", {})):
         parts.append(", ".join(_describe_measured(shared["measured"])) + " (measured)")
+    if "tempo_bpm" in shared.get("measured", {}):
+        parts.append(_describe_tempo(shared["measured"]["tempo_bpm"]))
     if parts:
         lines.append("Shared with seed: " + " · ".join(parts))
     if "estimates" in evidence:
         lines.append("Model estimates: " + " · ".join(_describe_estimates(evidence["estimates"])))
-    if "measured" in evidence:
+    if _describe_measured(evidence.get("measured", {})):
         lines.append("Measured: " + " · ".join(_describe_measured(evidence["measured"])))
+    if "tempo_bpm" in evidence.get("measured", {}):
+        lines.append(f"Tempo estimate: {_describe_tempo(evidence['measured']['tempo_bpm'])} "
+                     "(beat tracker; can read half or double time)")
     return lines
 
 
@@ -426,7 +523,7 @@ def _capitalize(text: str) -> str:
 class _Fact:
     """One clause a why line may state. Equal facts read identically."""
 
-    group: str  # "filter" | "agree" | "shared_est" | "shared_meas" | "est" | "meas"
+    group: str  # "filter" | "agree" | "shared_est" | "shared_meas" | "words" | "est" | "meas" | "tempo"
     text: str
 
 
@@ -458,20 +555,25 @@ def _facts(evidence: dict[str, object]) -> list[_Fact]:
         named |= set(estimates) - {"kind"}
         measured = shared.get("measured", {})
         if "tempo_bpm" in measured:
-            facts.append(_Fact("shared_meas", "similar tempo"))
+            facts.append(_Fact("shared_meas", _describe_tempo(measured["tempo_bpm"])))
             named.add("tempo_bpm")
         if "energy" in measured:
-            facts.append(_Fact("shared_meas", f"both {measured['energy']} energy"))
+            facts.append(_Fact("shared_meas", _describe_energy(measured["energy"])))
             named.add("energy")
+    if "sound_match" in evidence:
+        facts += [_Fact("words", text) for text in _describe_words(evidence["sound_match"])]
     est = {k: v for k, v in evidence.get("estimates", {}).items() if k != "kind" and k not in named}
     facts += [_Fact("est", value) for value in _estimate_values(est)]
     meas = {k: v for k, v in evidence.get("measured", {}).items() if k != "kind" and k not in named}
     facts += [_Fact("meas", text) for text in _describe_measured(meas)]
+    if "tempo_bpm" in meas:
+        facts.append(_Fact("tempo", _describe_tempo(meas["tempo_bpm"])))
     return facts
 
 
 def _render(facts: list[_Fact], anchor: str | None = None, moved: bool = False) -> list[str]:
-    """Clauses in reading order: lead, anchor, variety note, estimates, measurements."""
+    """Clauses in reading order: lead, anchor, word associations, variety note,
+    estimates, measurements, tempo estimate."""
     def texts(group: str) -> list[str]:
         return [f.text for f in facts if f.group == group]
 
@@ -486,12 +588,16 @@ def _render(facts: list[_Fact], anchor: str | None = None, moved: bool = False) 
     parts = [", ".join(lead)] if lead else []
     if anchor:
         parts.append(anchor)
+    if texts("words"):
+        parts.append("word associations (audio model): " + ", ".join(texts("words")))
     if moved:
         parts.append("chosen for variety")
     if texts("est"):
         parts.append("estimated " + ", ".join(texts("est")))
     if texts("meas"):
         parts.append(", ".join(texts("meas")) + " (measured)")
+    if texts("tempo"):
+        parts.append("tempo " + ", ".join(texts("tempo")) + " (beat-tracker estimate)")
     return parts
 
 

@@ -89,3 +89,25 @@ def test_blend_hides_filtered_tracks_and_never_returns_the_seed(rec):
     assert [r.track_id for r in answer.results] == ["d"]
     assert (answer.hidden_mismatch, answer.hidden_unknown) == (1, 1)
     assert answer.results[0].evidence["filters_passed"][0]["value"] == "instrumental"
+
+
+def test_search_results_carry_word_associations(rec):
+    """StubEncoder: every text but "toward a" encodes to b's direction, so both words
+    ("toward", "b") rank the catalog b > c > a = d."""
+    answer = rec.recommend(query="toward a and b", k=4)
+    expected = {"b": 0.0, "c": 25.0, "a": 50.0, "d": 50.0}
+    for r in answer.results:
+        terms = r.evidence["sound_match"]["terms"]
+        assert [t["term"] for t in terms] == ["toward", "b"]
+        assert all(t["top_percent"] == expected[r.track_id] for t in terms)
+        assert "word associations (audio model)" in r.why
+
+
+def test_seed_only_and_single_word_searches_have_no_word_associations(rec):
+    assert all("sound_match" not in r.evidence for r in rec.recommend(seed_id="a").results)
+    assert all("sound_match" not in r.evidence for r in rec.recommend(query="toward a").results)
+
+
+def test_blend_results_carry_word_associations(rec):
+    answer = rec.recommend(query="toward a and b", seed_id="a", k=3)
+    assert all("sound_match" in r.evidence for r in answer.results)

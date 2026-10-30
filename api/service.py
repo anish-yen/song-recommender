@@ -23,6 +23,8 @@ from recommendation_engine.evidence import (
     explained_search,
     explained_similar,
     list_reasons,
+    search_terms,
+    sound_match,
     track_estimates,
     track_measurements,
 )
@@ -215,7 +217,7 @@ class Recommender:
             out = explained_search(self.catalog, self.encode(query), query_text=query,
                                    attributes=self.attributes, filters=filters, k=pool_k,
                                    query_space=self.encoder.space, max_per_artist=max_per_artist)
-        picked = self._rerank(out.results, k)
+        picked = self._with_word_associations(self._rerank(out.results, k), query)
         reasons = list_reasons([r.evidence for r in picked])
         results = [
             Ranked(r.track_id, self.catalog.metadata[r.track_id], r.similarity,
@@ -224,6 +226,20 @@ class Recommender:
         ]
         return Answer(mode, results, out.hidden_mismatch, out.hidden_unknown,
                       summary=reasons.summary)
+
+    def _with_word_associations(self, picked: list, query: str) -> list:
+        """Each search word's catalog standing for the returned tracks only.
+
+        Explanation only: it runs after ranking and the rerank and never changes the
+        order. Seed-only and one-word searches have nothing to decompose.
+        """
+        terms = search_terms(query)
+        if not terms or not picked:
+            return picked
+        words = sound_match(self.catalog, {t: self.encode(t) for t in terms},
+                            [r.track_id for r in picked])
+        return [dataclasses.replace(r, evidence={**r.evidence, "sound_match": words[r.track_id]})
+                for r in picked]
 
     def _rerank(self, pool: list, k: int) -> list:
         """Pick ``k`` of ``pool`` with MMR; similarity ranks and scores are untouched."""

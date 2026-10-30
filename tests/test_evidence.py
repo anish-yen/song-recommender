@@ -18,7 +18,9 @@ from recommendation_engine.evidence import (
     explained_similar,
     list_reasons,
     query_terms,
+    search_terms,
     short_reason,
+    sound_match,
     summarize,
 )
 from recommendation_engine.filters import AttributeFilters, apply_filters, energy_band
@@ -185,7 +187,8 @@ class TestExplainedSimilar:
             # 124 is within 8% of the seed's 120 BPM; 90 is not.
             "b": {"estimates": {"kind": ESTIMATE_KIND, "mood": ["calm"]},
                   "measured": {"kind": MEASURED_KIND, "tempo_bpm": [120.0, 124.0]}},
-            "d": {"measured": {"kind": MEASURED_KIND, "energy": "low"}},
+            "d": {"measured": {"kind": MEASURED_KIND, "energy": {
+                "band": "low", "percentile": 0.2, "seed_percentile": 0.1}}},
         }
 
     def test_seed_failing_a_filter_is_not_counted_as_hidden(self, catalog):
@@ -254,7 +257,7 @@ class TestExplainedBlend:
                             neighborhood=2).results[0].evidence
         assert short_reason(c) == (
             '#1 for "q" among the 2 songs closest to Title d (#2 closest) · '
-            "estimated jazz · high energy for this catalog (measured)"
+            "estimated jazz · high energy, 90th percentile (measured)"
         )
         assert summarize(c)[0] == (
             'Why: best match for "q" (rank 1) among the 2 songs that sound closest '
@@ -271,20 +274,22 @@ class TestSummary:
             "passed your filters: instrumental (model estimate)",
             'Agrees with your search: "calm" (model estimate)',
             "Model estimates: instrumental · calm",
-            "Measured: 124 BPM · medium energy for this catalog",
+            "Measured: medium energy, 50th percentile",
+            "Tempo estimate: ~124 BPM (beat tracker; can read half or double time)",
         ]
 
     def test_tempo_reason_quotes_the_measured_value(self, catalog):
         out = explained_search(catalog, QUERY, query_text="q", attributes=ATTRS,
                                filters=AttributeFilters(tempo_min=100, tempo_max=130), k=1)
         assert summarize(out.results[0].evidence)[0].endswith(
-            "passed your filters: 100-130 BPM (measured 120)"
+            "passed your filters: 100-130 BPM (beat-tracker estimate ~120)"
         )
 
     def test_shared_with_seed_separates_estimates_from_measurements(self, catalog):
         out = explained_similar(catalog, "a", attributes=ATTRS, k=2)
         assert summarize(out.results[1].evidence)[1] == (
-            "Shared with seed: calm (model estimates) · similar tempo (120 vs 124 BPM) (measured)"
+            "Shared with seed: calm (model estimates) · "
+            "similar tempo (~124 vs seed ~120 BPM, beat-tracker estimate)"
         )
 
 
@@ -324,21 +329,24 @@ class TestShortReason:
                                filters=AttributeFilters(vocals="instrumental"), k=1)
         assert short_reason(out.results[0].evidence) == (
             'Instrumental (model estimate) · #1 of 2 for "calm" · '
-            'estimated calm · 124 BPM, medium energy for this catalog (measured)'
+            'estimated calm · medium energy, 50th percentile (measured) · '
+            'tempo ~124 BPM (beat-tracker estimate)'
         )
 
     def test_query_agreement_next(self, catalog):
         out = explained_search(catalog, QUERY, query_text="relaxing", attributes=ATTRS, k=1)
         assert short_reason(out.results[0].evidence) == (
             'Matches "relaxing" (calm) in your search (model estimate) · #1 of 4 for "relaxing" · '
-            'estimated vocal, jazz · 120 BPM, low energy for this catalog (measured)'
+            'estimated vocal, jazz · low energy, 10th percentile (measured) · '
+            'tempo ~120 BPM (beat-tracker estimate)'
         )
 
     def test_similar_songs_name_what_they_share(self, catalog):
         out = explained_similar(catalog, "a", attributes=ATTRS, k=2)
         assert short_reason(out.results[1].evidence) == (
-            "Both calm (model estimates), similar tempo · #2 of 3 closest in sound to Title a · "
-            "estimated instrumental · medium energy for this catalog (measured)"
+            "Both calm (model estimates), similar tempo (~124 vs seed ~120 BPM, beat-tracker "
+            "estimate) · #2 of 3 closest in sound to Title a · estimated instrumental · "
+            "medium energy, 50th percentile (measured)"
         )
 
     def test_otherwise_only_the_match(self, catalog):
@@ -360,7 +368,8 @@ class TestWhyIsHonest:
         why = short_reason(explained_search(catalog, QUERY, query_text="q",
                                             attributes=ATTRS, k=1).results[0].evidence)
         assert "estimated vocal, jazz, calm, sad" in why
-        assert "120 BPM, low energy for this catalog (measured)" in why
+        assert "low energy, 10th percentile (measured)" in why
+        assert "tempo ~120 BPM (beat-tracker estimate)" in why
 
     def test_each_result_reads_differently(self, catalog):
         out = explained_search(catalog, QUERY, query_text="q", attributes=ATTRS, k=4)
@@ -419,9 +428,9 @@ class TestListReasons:
             'Ranked by how closely each song sounds like "q" · all 2: calm mood (model estimate)')
         assert reasons.lines == [
             "#1 of 2 by sound · estimated vocal, jazz · "
-            "120 BPM, low energy for this catalog (measured)",
+            "low energy, 10th percentile (measured) · tempo ~120 BPM (beat-tracker estimate)",
             "#2 of 2 by sound · estimated instrumental · "
-            "124 BPM, medium energy for this catalog (measured)",
+            "medium energy, 50th percentile (measured) · tempo ~124 BPM (beat-tracker estimate)",
         ]
 
     def test_seed_lists_name_the_seed_once(self, catalog):
@@ -468,9 +477,79 @@ class TestListReasons:
         reasons = list_reasons([out.results[0].evidence])
         assert reasons.summary == 'Ranked by how closely each song sounds like "q"'
         assert reasons.lines == ["Instrumental (model estimate) · #1 of 2 by sound · "
-                                 "estimated calm · 124 BPM, medium energy for this catalog "
-                                 "(measured)"]
+                                 "estimated calm · medium energy, 50th percentile (measured) · "
+                                 "tempo ~124 BPM (beat-tracker estimate)"]
 
     def test_empty_list(self):
         reasons = list_reasons([])
         assert (reasons.summary, reasons.lines) == ("", [])
+
+
+def with_words(evidence, *terms):
+    return {**evidence, "sound_match": {"kind": "clap-text-audio", "terms": [
+        {"term": t, "top_percent": p} for t, p in terms]}}
+
+
+class TestWordAssociations:
+    @pytest.mark.parametrize("query, expected", [
+        ("calm piano at night", ["calm", "piano", "night"]),
+        ("calm calm piano", ["calm", "piano"]),
+        ("music without heavy vocals", []),
+        ("jazz", []),
+        ("sad acoustic guitar songs for a rainy day", ["sad", "acoustic", "guitar", "rainy"]),
+        ("dark hip-hop beats", ["dark", "hip hop", "beats"]),
+    ])
+    def test_search_terms_are_the_content_words(self, query, expected):
+        assert search_terms(query) == expected
+
+    def test_percent_is_the_share_of_the_catalog_scoring_higher(self, catalog):
+        out = sound_match(catalog, {"x": QUERY, "y": np.array([0, 1, 0, 0], dtype=np.float32)},
+                          ["a", "c"])
+        # x: a is best (0 higher); y: b and c beat a's 0.0, d ties it (not higher).
+        assert out["a"]["terms"] == [{"term": "x", "top_percent": 0.0},
+                                     {"term": "y", "top_percent": 50.0}]
+        # c is beaten only by a on x and only by b on y; the tie keeps input order.
+        assert out["c"]["terms"] == [{"term": "x", "top_percent": 25.0},
+                                     {"term": "y", "top_percent": 25.0}]
+        assert out["a"]["kind"] == "clap-text-audio"
+
+    def test_associations_are_labelled_as_such_and_never_overclaim(self, catalog):
+        ev = explained_search(catalog, QUERY, query_text="q", attributes=None, k=1).results[0].evidence
+        assert short_reason(with_words(ev, ("piano", 0.4), ("calm", 18.6))) == (
+            '#1 of 4 for "q" · word associations (audio model): "piano" top 1%, "calm" top 19%')
+
+    def test_details_say_associations_are_not_the_full_query_score(self, catalog):
+        ev = explained_search(catalog, QUERY, query_text="q", attributes=None, k=1).results[0].evidence
+        assert summarize(with_words(ev, ("piano", 0.4), ("calm", 18.6)))[1] == (
+            'Word associations (audio model, each word scored alone; not the full-query '
+            'score): "piano" top 1% · "calm" top 19%')
+
+    def test_no_associations_no_mention(self, catalog):
+        ev = explained_search(catalog, QUERY, query_text="q", attributes=ATTRS, k=1).results[0].evidence
+        assert "audio model" not in short_reason(ev)
+        assert not any("Word associations" in line for line in summarize(ev))
+
+    @pytest.mark.parametrize("percentile, text", [
+        (0.01, "1st"), (0.02, "2nd"), (0.03, "3rd"), (0.11, "11th"), (0.12, "12th"),
+        (0.13, "13th"), (0.21, "21st"), (0.5, "50th"), (1.0, "100th"),
+    ])
+    def test_energy_percentile_ordinals(self, catalog, percentile, text):
+        ev = {"match": {"kind": "query", "query": "q", "rank": 1, "of": 4},
+              "measured": {"kind": MEASURED_KIND,
+                           "energy": {"band": energy_band(percentile), "percentile": percentile}}}
+        assert f", {text} percentile (measured)" in short_reason(ev)
+
+    def test_seed_energy_is_compared_in_numbers(self, catalog):
+        d = explained_similar(catalog, "a", attributes=ATTRS, k=3).results[2].evidence
+        assert d["match"]["seed_track_id"] == "a"
+        assert short_reason(d).startswith("Both low energy (20th vs seed 10th percentile) · #3 of 3")
+
+    def test_per_track_associations_stay_on_their_lines(self, catalog):
+        out = explained_search(catalog, QUERY, query_text="q", attributes=None, k=3)
+        evs = [with_words(r.evidence, ("piano", p)) for r, p in zip(out.results, (0.2, 7.0, 30.0))]
+        reasons = list_reasons(evs)
+        assert "piano" not in reasons.summary
+        assert [line.split(" · ")[1] for line in reasons.lines] == [
+            'word associations (audio model): "piano" top 1%',
+            'word associations (audio model): "piano" top 7%',
+            'word associations (audio model): "piano" top 30%']
