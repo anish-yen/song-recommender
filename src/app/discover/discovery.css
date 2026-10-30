@@ -69,3 +69,56 @@
   font: 0.62rem 'DM Mono', monospace;
   color: #6d746d;
 }
+
+.results-summary {
+  font: 0.7rem 'DM Mono', monospace;
+  color: var(--lime);
+  margin: 0 0 1rem;
+  line-height: 1.6;
+}
+
+.why-details {
+  margin-top: 0.35rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.why-details summary {
+  cursor: pointer;
+  color: #b7bdb6;
+  width: fit-content;
+}
+
+.why-details ul {
+  margin: 0.4rem 0 0;
+  padding-left: 1rem;
+  line-height: 1.6;
+}
+
+.seed-button {
+  font-size: 0.72rem;
+  color: var(--lime);
+}
+
+/* .seed-row label sets flex: 1; the closeness label must not stretch. */
+.seed-row .closeness {
+  flex: 0 0 auto;
+}
+
+.closeness select {
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--paper);
+  padding: 0.6rem 0.8rem;
+  font-size: 0.72rem;
+}
+
+.closeness select option {
+  color: var(--ink);
+}
+
+.show-more {
+  display: flex;
+  margin: 1.6rem auto 0;
+}
