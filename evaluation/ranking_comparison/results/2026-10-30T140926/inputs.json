@@ -1,0 +1,66 @@
+{
+  "description": "Seed pool (current) vs combined z-score (pushed integration branch) on identical inputs. Same index, k, artist cap, filters and diversity weight for every run.",
+  "index_dir": ".index-fma-small",
+  "methods": {
+    "seed_pool": {
+      "ref": "WORKTREE",
+      "label": "seed pool: the seed's nearest N, ranked by text cosine"
+    },
+    "zscore_sum": {
+      "ref": "origin/feature/recommendation-integration",
+      "label": "combined: z(text cosine) + z(seed cosine) over the whole catalog"
+    }
+  },
+  "settings": {
+    "k": 10,
+    "max_per_artist": 2,
+    "filters": {},
+    "seed_neighborhood": 200
+  },
+  "seed": {
+    "track_id": "fma-124873",
+    "title": "Crystal Echoes",
+    "artist": "Sergey Cheremisinov"
+  },
+  "cases": [
+    {
+      "id": "text-calm",
+      "query": "calm piano at night",
+      "seed": false
+    },
+    {
+      "id": "seed-only",
+      "query": "",
+      "seed": true
+    },
+    {
+      "id": "blend-calm",
+      "query": "calm piano at night",
+      "seed": true
+    },
+    {
+      "id": "text-contrast",
+      "query": "aggressive heavy metal with loud drums",
+      "seed": false
+    },
+    {
+      "id": "blend-contrast",
+      "query": "aggressive heavy metal with loud drums",
+      "seed": true
+    }
+  ],
+  "pairs": [
+    {
+      "case": "text-calm",
+      "a": "fma-138025",
+      "b": "fma-134580",
+      "note": "Escape vs Old Ally"
+    },
+    {
+      "case": "blend-calm",
+      "a": "fma-138025",
+      "b": "fma-134580",
+      "note": "Escape vs Old Ally"
+    }
+  ]
+}
