@@ -314,6 +314,13 @@ class TestRerankIsWired:
                               json={"query": "toward a", "k": 5, "max_per_artist": None})
         assert ids(response) == ["t00", "t01", "t02", "t03", "t04"]
 
+    def test_asking_for_more_extends_the_same_list(self):
+        """Show more re-asks with a larger k; the first page must not reshuffle."""
+        with TestClient(create_app(Recommender(wide_catalog(30), None, Between()))) as c:
+            first = ids(c.post("/recommendations", json={"query": "x", "k": 5, "max_per_artist": None}))
+            more = ids(c.post("/recommendations", json={"query": "x", "k": 10, "max_per_artist": None}))
+        assert more[:5] == first
+
 
 def satisfies(track_id, filters, attrs):
     from recommendation_engine.filters import AttributeFilters, apply_filters
