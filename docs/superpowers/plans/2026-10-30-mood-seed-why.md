@@ -1296,3 +1296,80 @@ Report to the user: the test counts, the Step 1 numbers, the screenshots, and an
 - Activity words ("gym music" → high energy): a teammate's work. This branch only changes how reasons are worded. When the teammate's inferred-filter evidence arrives as `filters_passed` entries, `_facts` words it like any other filter, with no change needed here.
 - Cross-query "hub" tracks (one track in 7 of 12 mood top-5s on the 800-track sample): a ranking-quality problem; measure on FMA-small before planning a fix.
 - Listener grading (10 mood queries + 20 seeds), pgvector, auth/playlists/playback, the demo video.
+
+---
+
+## Addendum (2026-10-30, after the Task 4 walkthrough) — execute Tasks 6 and 7 before Task 5
+
+**Why.** The user checked the page: the why lines still read alike ("Matches "calm" … estimated instrumental, ambient") and do not say *why the audio matched*. They also could not tell whether the filters worked. Measured on the full index:
+
+- **Filters work.** 5 filter combinations × 10 results each, all on "calm piano at night": 0 violations. Hidden counts were plausible: Energy high hid 6,029; mood sad hid 3,666 mismatches plus 3,216 unknown. The problem is visibility: once a filter is common to every result it moves into the summary, so the rows never show it.
+- **The audio model can say which of the user's words each song matched, and the answer differs per song.** Each content word of the query was embedded alone and ranked against the catalog. For "calm piano at night", "Escape" is top 0.9% for "piano" but top 19% for "calm"; "Old Ally" is top 6% for "piano" and top 43% for "calm". For "dark electronic with heavy bass", "Summon" is top 8% for "electronic" and top 5% for "heavy bass", but top 55% for "dark". This is the same model and the same cosine that ranked the list, so it is evidence of *why*, not an invented label.
+- **Tempo has double-time errors.** About 16% of low-energy/ambient tracks measure ≥ 140 BPM, and beat clarity does not predict it (13-22% across every clarity band). Fixing it means re-running the tempo analysis; that is out of scope here, so it is recorded for the user. This task does not hide or alter BPM values.
+
+### Task 6: Say which words the audio matched, and make seed comparisons numeric
+
+**Files:**
+- Modify: `recommendation_engine/evidence.py`
+- Modify: `api/service.py` (`recommend`: attach sound-match evidence to the picked results, search and blend modes)
+- Test: `tests/test_evidence.py`, `tests/test_service.py`, `tests/test_api.py` (update every pinned string the wording change moves)
+
+**Interfaces:**
+- `evidence.SOUND_KIND = "clap-text-audio"`, `evidence.MAX_SOUND_TERMS = 4`, `evidence.STOPWORDS: frozenset[str]` containing exactly: a, an, the, and, or, with, for, of, to, in, on, at, my, me, some, something, that, this, is, it, like, music, song, songs, track, tracks, playlist, vibe, vibes.
+- `evidence.search_terms(query: str) -> list[str]`: lowercase words matching `[a-z&]+` (fold "hip hop"/"hip-hop" to "hip hop", as `query_terms` does). Drop stopwords, negation words, and any word within `NEGATION_WINDOW` after a negation (reuse `NEGATIONS`). De-duplicate and keep order, then cut to `MAX_SOUND_TERMS`. Return `[]` when fewer than 2 terms remain, because one term just repeats the query.
+- `evidence.sound_match(catalog, term_vectors: dict[str, np.ndarray], track_ids: list[str]) -> dict[str, dict]`: for each track id, `{"kind": SOUND_KIND, "terms": [{"term": str, "top_percent": float}, ...]}`, sorted by `top_percent` ascending (best first; ties keep `term_vectors` order). Compute `top_percent` = 100 × (catalog tracks with a strictly higher cosine for that term) / len(catalog), rounded to 1 decimal, using `cosine_scores(vector, catalog.vectors)`.
+- Results gain `evidence["sound_match"]` in search and blend modes when `search_terms(query)` is non-empty. `Recommender.recommend` encodes each term with `self.encode` once per request, only for the final `k` picked results, after the rerank and before `list_reasons`.
+- `shared_with_seed`: measured `energy` becomes `{"band": str, "percentile": float, "seed_percentile": float}` (it used to be the bare band string); `tempo_bpm` stays `[seed_bpm, result_bpm]`.
+
+**Wording (in `_facts` / `_render` / `summarize`):**
+- New fact group `"sound"`: one fact per term. It renders first in a line, before the lead, as one clause: `Audio model: sounds like "piano" (top 1% of songs), "night" (top 15%), "calm" (top 19%)`. The percentage is `max(1, math.ceil(top_percent))`, so it never overclaims. Only the first term carries "of songs". `summarize` adds a line `Audio match by word: "piano" top 1% · "night" top 15% · "calm" top 19%` after the `Why:` line.
+- Own energy fact: `low energy for this catalog` → `low energy (12th percentile)`, using percentile × 100 rounded with a correct ordinal suffix (1st, 2nd, 3rd, 4th, 11th, 12th, 13th, 21st, 22nd, 23rd, 100th). `summarize`'s `Measured:` line uses the same text.
+- Shared tempo fact: `similar tempo` → `similar tempo (124 vs seed 120 BPM)`, result BPM first.
+- Shared energy fact: `both low energy` → `both low energy (12th vs seed 15th percentile)`.
+- Everything else (filters, query agreement, estimates, anchors, summary context) is unchanged.
+
+**Tests (concrete; 4-track fixture a=[1,0,0,0], b=[0,1,0,0], c=[.707,.707,0,0], d=[-1,0,0,0]):**
+- `search_terms`:
+  - "calm piano at night" → ["calm", "piano", "night"]
+  - "calm calm piano" → ["calm", "piano"]
+  - "music without heavy vocals" → []
+  - "jazz" → []
+  - "sad acoustic guitar songs for a rainy day" → ["sad", "acoustic", "guitar", "rainy"]
+  - "dark hip-hop beats" → ["dark", "hip hop", "beats"]
+- `sound_match(catalog, {"x": [1,0,0,0], "y": [0,1,0,0]}, ["a", "c"])`:
+  - a → terms [x 0.0, y 50.0]. For y, b scores 1 and c 0.707 are strictly higher than a's 0, so 2 of 4 = 50.0.
+  - c → [x 25.0, y 25.0], in that order (tie keeps input order).
+- `short_reason` with `sound_match` terms [piano 0.4, calm 18.6] and no other evidence except the query match → `Audio model: sounds like "piano" (top 1% of songs), "calm" (top 19%) · #1 of 4 for "q"`.
+- Ordinal energy text for percentiles 0.01, 0.02, 0.03, 0.11, 0.12, 0.13, 0.21, 0.5 and 1.0 → 1st, 2nd, 3rd, 11th, 12th, 13th, 21st, 50th, 100th.
+- Seed wording: `explained_similar(catalog, "a", attributes=ATTRS, k=2)`, result b → `Both calm (model estimates), similar tempo (124 vs seed 120 BPM) · #2 of 3 closest in sound to Title a · estimated instrumental · medium energy (50th percentile) (measured)`.
+- Service: `recommend(query="toward a and b", k=2)` with the API tests' `StubEncoder`. "toward a" encodes to a's direction and any other text to b's; `search_terms("toward a and b")` = ["toward", "b"]. Every result gets `evidence["sound_match"]["terms"]`, with 2 entries whose percentages match a hand computation. `recommend(seed_id="a")` (no query) results have no `sound_match`.
+- `list_reasons`: a list whose sound facts differ per result keeps them on each line, never in the summary. Add a parametrized case to `test_no_clause_repeats_on_every_line`.
+- Update every existing test whose pinned string moves (energy, shared tempo/energy). Change only the moved substring; keep each test's intent. Expect about 11 assertions.
+- Honesty: a track without `sound_match` evidence never mentions "Audio model".
+
+**Steps:** TDD as usual. Write the failing tests and run them (RED). Implement. Update the pinned strings. Run the full suite (GREEN). Run `git diff --check`. Commit with `feat(evidence): name the words the audio matched and compare seed tempo/energy in numbers`.
+
+### Task 7: Show each song's attributes as chips so filters are visible
+
+**Files:**
+- Modify: `src/app/discover/page.js` (`TrackResult` only)
+- Modify: `src/app/discover/discovery.css` (append)
+- Create: `src/lib/track-chips.js` (pure function) and test `tests/track-chips.test.js`
+
+**Interfaces:**
+- `trackChips(evidence) -> Array<{ key: string, label: string, matched: boolean }>`. Order: genre, vocals, each mood, tempo, energy, built from `evidence.estimates` and `evidence.measured`. Labels:
+  - genre: `rock (est.)`
+  - vocals: `instrumental (est.)`
+  - mood: `calm (est.)`, one chip each
+  - tempo: `136 BPM`
+  - energy: `low energy · 12th pct`
+- `matched` is true when `evidence.filters_passed` has an entry for that attribute (tempo → `tempo`, energy → `energy`, a mood chip only when its value equals the filter value). Missing attributes produce no chip. Nothing is invented.
+- `TrackResult` renders `<ul className="track-chips">` with `<li className={matched ? 'chip matched' : 'chip'}>` under the why line. Matched chips get the lime border and a `title="Passed your filter"`.
+
+**Tests (`node --test`):**
+- A full evidence object yields the chips in order, with the exact labels.
+- `filters_passed` for energy and mood=calm marks exactly those chips as matched.
+- Empty evidence → `[]`.
+- A track with no tempo has no tempo chip.
+
+**Steps:** write the failing JS tests and run `npm test` (RED). Implement. Run `npm test && npm run lint` (GREEN). Do not run `npm run build`. Commit with `feat(discover): attribute chips per result, highlighted when they passed a filter`.
