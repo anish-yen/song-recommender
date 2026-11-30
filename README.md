@@ -1,5 +1,9 @@
 # song-recommender
 
+> **Branch `integration/mood-seed-why-peers` is a testing version, not ready to merge.** It combines
+> the mood + seed, query-mapping, hub-correction and pgvector branches for team testing. Setup,
+> merge decisions, test results and known limitations: [INTEGRATION-TESTING.md](INTEGRATION-TESTING.md).
+
 A music recommendation platform that matches songs by **how they sound** — audio and text
 embeddings — rather than by collaborative filtering over artist and genre.
 
