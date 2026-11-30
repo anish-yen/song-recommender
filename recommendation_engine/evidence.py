@@ -37,6 +37,7 @@ from .attributes import ESTIMATE_KIND, LABELS, MEASURED_KIND
 from .config import EmbeddingSpace
 from .errors import RecommenderError
 from .filters import AttributeFilters, FilterOutcome, apply_filters, energy_band
+from .hubness import HubAdjustment
 from .similarity import Catalog, Recommendation, cosine_scores, search, similar_to
 
 #: Two tempos within this fraction of the seed's count as "similar tempo".
@@ -277,6 +278,8 @@ def _with_evidence(
     seed_attrs: tuple[dict[str, object], dict[str, object]] | None = None,
     terms: list[dict[str, str]] | None = None,
     boosts: tuple[Boost, ...] = (),
+    catalog: Catalog | None = None,
+    hub: HubAdjustment | None = None,
 ) -> list[Recommendation]:
     explained = []
     for rank, rec in enumerate(results, start=1):
@@ -308,6 +311,8 @@ def _with_evidence(
                      "amount": b.amount}
                     for b, measured in fitted if measured is not None
                 ]
+        if hub is not None and catalog is not None:
+            evidence["hubness"] = hub.evidence(catalog.position_of(rec.track_id))
         explained.append(dataclasses.replace(rec, evidence=evidence))
     return explained
 
@@ -351,6 +356,7 @@ def explained_search(
     similar_to: str | None = None,
     min_z: float | None = None,
     hide_weak: bool = True,
+    hub: HubAdjustment | None = None,
 ) -> ExplainedResults:
     """Mood search with filters applied before the ``k`` cut, plus evidence.
 
@@ -361,6 +367,9 @@ def explained_search(
     whose cosine is below ``mean + min_z * std`` of the whole catalog's cosines are
     weak matches: dropped and counted in ``hidden_weak``, or with ``hide_weak=False``
     kept and marked (``match["weak"]``). A boost never rescues one.
+
+    ``hub`` reorders by hub-corrected score (``hubness.py``); each result's
+    evidence then records the penalty that was applied.
     """
     outcome = _filter(catalog, attributes, filters)
     excluded = outcome.excluded if outcome else frozenset()
@@ -373,7 +382,8 @@ def explained_search(
             for t in catalog.track_ids
         ], dtype=np.float32)
     results = search(catalog, query_vector, k=k, query_space=query_space,
-                     exclude=excluded, max_per_artist=max_per_artist, bonus=bonus)
+                     exclude=excluded, max_per_artist=max_per_artist, bonus=bonus,
+                     penalty=hub.offsets() if hub else None)
     weak: set[str] = set()
     if min_z is not None and results:
         scores = cosine_scores(query_vector, catalog.vectors)
@@ -390,7 +400,7 @@ def explained_search(
     explained = _with_evidence(
         results, match=match,
         candidates=len(catalog) - len(excluded), attributes=attributes, outcome=outcome,
-        terms=query_terms(query_text), boosts=boosts,
+        terms=query_terms(query_text), boosts=boosts, catalog=catalog, hub=hub,
     )
     for r in explained:
         if r.track_id in weak:
@@ -411,13 +421,15 @@ def explained_similar(
     filters: AttributeFilters = AttributeFilters(),
     k: int = 10,
     max_per_artist: int | None = None,
+    hub: HubAdjustment | None = None,
 ) -> ExplainedResults:
     """Similar songs with filters applied before the ``k`` cut, plus evidence."""
     catalog.position_of(track_id)  # unknown seed -> UnknownTrackError before filtering
     outcome = _filter(catalog, attributes, filters)
     excluded = (outcome.excluded if outcome else frozenset()) - {track_id}
     results = similar_to(catalog, track_id, k=k, exclude=excluded,
-                         max_per_artist=max_per_artist)
+                         max_per_artist=max_per_artist,
+                         penalty=hub.offsets() if hub else None)
     seed_title = str(catalog.metadata.get(track_id, {}).get("title", track_id))
     seed_attrs = None
     if attributes is not None:
@@ -428,6 +440,7 @@ def explained_similar(
         match={"kind": "seed", "seed_track_id": track_id, "seed_title": seed_title},
         candidates=len(catalog) - len(excluded) - 1,
         attributes=attributes, outcome=outcome, seed_attrs=seed_attrs,
+        catalog=catalog, hub=hub,
     )
     return ExplainedResults(
         explained,
@@ -449,6 +462,8 @@ def explained_blend(
     query_space: EmbeddingSpace | None = None,
     max_per_artist: int | None = None,
     similar_to: str | None = None,
+    seed_hub: HubAdjustment | None = None,
+    query_hub: HubAdjustment | None = None,
 ) -> ExplainedResults:
     """A seed and a search together: the seed picks the neighbourhood, the words rank it.
 
@@ -461,22 +476,28 @@ def explained_blend(
     ``similar_to`` names the labelled search whose sound ``intents.py`` blended into
     ``query_vector``, as in ``explained_search``. Interpretation boosts are not
     applied here yet.
+
+    Hub correction (``hubness.py``) applies to both steps, so a hub cannot get in
+    through whichever step is uncorrected: ``seed_hub`` (audio) picks the
+    neighbourhood, ``query_hub`` (text) ranks it. Results then record both penalties.
     """
     hood = explained_similar(catalog, seed_id, attributes=attributes, filters=filters,
-                             k=neighborhood)
+                             k=neighborhood, hub=seed_hub)
     near = {r.track_id: r for r in hood.results}
     if not near:
         return ExplainedResults([], hood.hidden_mismatch, hood.hidden_unknown)
     ranked = search(catalog, query_vector, k=min(k, len(near)), query_space=query_space,
                     exclude=frozenset(catalog.track_ids) - near.keys(),
-                    max_per_artist=max_per_artist)
+                    max_per_artist=max_per_artist,
+                    penalty=query_hub.offsets() if query_hub else None)
     seed_title = str(catalog.metadata.get(seed_id, {}).get("title", seed_id))
     terms = query_terms(query_text)
     explained = []
     for rank, rec in enumerate(ranked, start=1):
         seed_evidence = near[rec.track_id].evidence
         seed_match = seed_evidence["match"]
-        evidence = {key: value for key, value in seed_evidence.items() if key != "match"}
+        evidence = {key: value for key, value in seed_evidence.items()
+                    if key not in ("match", "hubness")}
         evidence["match"] = {
             "kind": "blend", "rank": rank, "of": len(near), "query": query_text,
             "similarity": round(rec.similarity, 4),
@@ -486,6 +507,13 @@ def explained_blend(
         }
         if similar_to:
             evidence["match"]["similar_to"] = similar_to
+        hub_ev = {}
+        if query_hub is not None:
+            hub_ev["query"] = query_hub.evidence(catalog.position_of(rec.track_id))
+        if "hubness" in seed_evidence:
+            hub_ev["seed"] = seed_evidence["hubness"]
+        if hub_ev:
+            evidence["hubness"] = hub_ev
         agreed = _agreement(terms, evidence.get("estimates", {}),
                             evidence.get("filters_passed", []))
         if agreed:

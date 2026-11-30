@@ -35,6 +35,7 @@ from recommendation_engine.errors import (
 )
 from recommendation_engine.evidence import summarize
 from recommendation_engine.filters import AttributeFilters
+from recommendation_engine.hubness import DEFAULT_HUB_WEIGHT
 from recommendation_engine.intents import PARTS
 
 from .service import (
@@ -142,6 +143,7 @@ def create_app(recommender: Recommender | None = None) -> FastAPI:
                     os.environ.get("INDEX_DIR", ".index"),
                     device=os.environ.get("DEVICE", "cpu"),
                     interpret=os.environ.get("QUERY_INTERPRETATION", "on") != "off",
+                    hub_weight=float(os.environ.get("HUB_WEIGHT", DEFAULT_HUB_WEIGHT)),
                 )
             except RecommenderError as exc:
                 # Stay up and answer 503 with the reason, rather than crash-looping.

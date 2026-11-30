@@ -33,6 +33,10 @@ class Recommendation:
     #: track, and model estimates marked with their ``kind``. Never from raw
     #: embedding dimensions, and never from an LLM.
     evidence: dict[str, object] = dataclasses.field(default_factory=dict)
+    #: The score the result was *ordered* by, when that differs from
+    #: ``similarity`` (an interpretation boost or a hub penalty). ``None``
+    #: means the order is plain ``similarity`` order.
+    rank_score: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -45,6 +49,8 @@ class Recommendation:
             payload["provider_url"] = self.provider_url
         if self.evidence:
             payload["evidence"] = dict(self.evidence)
+        if self.rank_score is not None:
+            payload["rank_score"] = self.rank_score
         return payload
 
 
@@ -162,6 +168,7 @@ def rank_by_score(
     exclude: frozenset[str] = frozenset(),
     max_per_artist: int | None = None,
     order_by: np.ndarray | None = None,
+    penalty: np.ndarray | None = None,
 ) -> list[Recommendation]:
     """Turn raw scores into ranked results.
 
@@ -171,8 +178,10 @@ def rank_by_score(
     could show a different ordering.
 
     ``order_by``, when given, decides the order instead (e.g. cosine plus a tempo
-    boost) while each result's ``similarity`` stays the plain score, so a ranking
-    adjustment is never reported as a closer sound match.
+    boost), and ``penalty`` (one value per catalog track, see ``hubness.py``) is
+    subtracted from it. Either way each result's ``similarity`` stays the plain
+    score, so a ranking adjustment is never reported as a closer sound match, and
+    the ordering score is carried as ``rank_score``.
     """
     k = _validate_k(k)
     if max_per_artist is not None:
@@ -181,19 +190,27 @@ def rank_by_score(
         if max_per_artist < 1:
             raise ValueError(f"max_per_artist must be at least 1, got {max_per_artist}")
 
-    order = scores if order_by is None else order_by
-    if len(order) != len(scores):
-        raise ValueError(f"order_by has {len(order)} values for {len(scores)} scores")
+    scores = np.asarray(scores)
+    order_scores = scores if order_by is None else np.asarray(order_by)
+    if order_scores.shape != scores.shape:
+        raise ValueError(f"order_by has {len(order_scores)} values for {len(scores)} scores")
+    if penalty is not None:
+        penalty = np.asarray(penalty, dtype=np.float64)
+        if penalty.shape != scores.shape or not np.all(np.isfinite(penalty)):
+            raise ValueError("penalty must be one finite value per catalog track")
+        order_scores = order_scores.astype(np.float64) - penalty
+    adjusted = order_by is not None or penalty is not None
+
     candidates = [
-        (self_id, float(rank_key), float(score))
-        for self_id, rank_key, score in zip(catalog.track_ids, order, scores)
+        (self_id, float(score), float(order))
+        for self_id, score, order in zip(catalog.track_ids, scores, order_scores)
         if self_id not in exclude
     ]
-    candidates.sort(key=lambda row: (-row[1], row[0]))
+    candidates.sort(key=lambda item: (-item[2], item[0]))
 
     results: list[Recommendation] = []
     per_artist: dict[str, int] = {}
-    for track_id, _, score in candidates:
+    for track_id, score, order in candidates:
         if len(results) == k:
             break
         meta = catalog.metadata.get(track_id, {})
@@ -210,6 +227,7 @@ def rank_by_score(
                 artist=artist,
                 similarity=score,
                 provider_url=meta.get("provider_url") or None,  # type: ignore[arg-type]
+                rank_score=order if adjusted else None,
             )
         )
     return results
@@ -224,6 +242,7 @@ def search(
     exclude: frozenset[str] = frozenset(),
     max_per_artist: int | None = None,
     bonus: np.ndarray | None = None,
+    penalty: np.ndarray | None = None,
 ) -> list[Recommendation]:
     """Rank the catalog against an already-encoded query vector.
 
@@ -240,7 +259,7 @@ def search(
     order_by = None if bonus is None else scores + np.asarray(bonus, dtype=np.float32)
     return rank_by_score(
         catalog, scores, k=k, exclude=exclude, max_per_artist=max_per_artist,
-        order_by=order_by,
+        order_by=order_by, penalty=penalty,
     )
 
 
@@ -251,6 +270,7 @@ def similar_to(
     k: int = 10,
     exclude: frozenset[str] = frozenset(),
     max_per_artist: int | None = None,
+    penalty: np.ndarray | None = None,
 ) -> list[Recommendation]:
     """Nearest neighbours of a catalog track, excluding the seed itself.
 
@@ -268,4 +288,5 @@ def similar_to(
         k=k,
         exclude=frozenset(exclude) | {track_id},
         max_per_artist=max_per_artist,
+        penalty=penalty,
     )

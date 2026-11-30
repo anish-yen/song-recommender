@@ -173,9 +173,10 @@ every other reason).
 `interpreted: [{attribute, value, status}]`, the sound's value being the matched search; the
 discover page shows each applied part as a chip — *Read as high energy ×*, *Read as similar to
 "cycling workout music" ×* — and removing one re-runs the search without it. Reasons state the
-measured fit: *"Fits your search: high energy, 152 BPM (measured) · closest sound match to "music
-for the gym", read as similar to "cycling workout music""*. Boosts are not applied to query+seed
-blends yet (their size is in cosine units; the blend is in z-scores). The vectors of the labelled
+measured fit: *"Fits your search: high energy, 152 BPM (measured) · #1 of 7,992 for "music for
+the gym", read as similar to "cycling workout music""*. Query+seed blends use the interpreted sound
+but not the boosts yet; the blend now ranks the seed's neighbourhood by text cosine, so boosts
+would fit its units, but that is untested. The vectors of the labelled
 searches are cached in `.cache/intents/`, keyed by the label file and both models (~20 s to build).
 
 **Evaluation.** Two fixed sets, each written **before** the code it tests; the teacher's prompt was

@@ -31,8 +31,15 @@ from recommendation_engine.evidence import (
     track_measurements,
 )
 from recommendation_engine.filters import ENERGY_BANDS, TEMPO_LIMITS, AttributeFilters
-from recommendation_engine.intents import QueryInterpreter, read_query
+from recommendation_engine.hubness import (
+    DEFAULT_HUB_WEIGHT,
+    HubPenalties,
+    adjustment,
+    load_hubness,
+    validate_weight,
+)
 from recommendation_engine.index import load_index
+from recommendation_engine.intents import QueryInterpreter, read_query
 from recommendation_engine.similarity import Catalog
 
 #: Upper bound on results per request; the design target is 10.
@@ -89,7 +96,9 @@ class Recommender:
     def __init__(self, catalog: Catalog, attributes, encoder, *,
                  diversity: float = DEFAULT_LAMBDA,
                  interpreter: QueryInterpreter | None = None,
-                 min_match_z: float | None = None) -> None:
+                 min_match_z: float | None = None,
+                 hubness: HubPenalties | None = None,
+                 hub_weight: float = DEFAULT_HUB_WEIGHT) -> None:
         self.catalog = catalog
         self.attributes = attributes
         self.encoder = encoder
@@ -101,13 +110,17 @@ class Recommender:
         #: Text-search results this far below the catalog's typical match are hidden
         #: (``evidence.MIN_MATCH_Z``); ``None`` keeps every result.
         self.min_match_z = min_match_z
+        #: Per-track hub penalties (``hubness.py``); ``None`` = no correction.
+        self.hubness = hubness
+        #: 0.5 ranks like CSLS; 0 switches hub correction off.
+        self.hub_weight = validate_weight(hub_weight)
         # Torch modules are not documented as safe for concurrent forward passes;
         # text encoding is ~15 ms, so serialising it costs little.
         self._encode_lock = threading.Lock()
 
     @classmethod
-    def from_index(cls, index_dir, *, device: str = "cpu",
-                   interpret: bool = True) -> "Recommender":
+    def from_index(cls, index_dir, *, device: str = "cpu", interpret: bool = True,
+                   hub_weight: float = DEFAULT_HUB_WEIGHT) -> "Recommender":
         catalog = load_index(index_dir)
         try:
             attributes = load_attributes(index_dir, catalog)
@@ -115,6 +128,11 @@ class Recommender:
             # No (or stale) attributes: search still works, filters are refused,
             # and reasons fall back to the similarity match alone.
             attributes = None
+        try:
+            hubness = load_hubness(index_dir, catalog)
+        except IndexCorruptError:
+            # Not built, or built for an older index: rank by plain cosine.
+            hubness = None
         from recommendation_engine.embeddings import ClapEncoder
 
         encoder = ClapEncoder(space=catalog.space, device=device)
@@ -122,7 +140,7 @@ class Recommender:
         interpreter = (QueryInterpreter.load(encoder.embed_text, catalog.space.describe())
                        if interpret else None)
         recommender = cls(catalog, attributes, encoder, interpreter=interpreter,
-                          min_match_z=MIN_MATCH_Z)
+                          min_match_z=MIN_MATCH_Z, hubness=hubness, hub_weight=hub_weight)
         # The first forward pass pays one-off setup (~1.4 s measured on CPU); pay it
         # at startup so the first user's search meets the latency target.
         recommender.encode("warm-up")
@@ -241,7 +259,8 @@ class Recommender:
                                   attributes=self.attributes, filters=filters, k=pool_k,
                                   neighborhood=seed_neighborhood,
                                   query_space=self.encoder.space, max_per_artist=max_per_artist,
-                                  similar_to=applied.similar_to if applied else None)
+                                  similar_to=applied.similar_to if applied else None,
+                                  seed_hub=self._hub("audio"), query_hub=self._hub("text"))
             # The interpreted sound ranks the seed's neighbourhood, but the energy and
             # tempo boosts are not applied to blends yet: say so.
             interpreted = [{**e, "status": "unavailable"}
@@ -250,7 +269,8 @@ class Recommender:
         elif seed_id:
             mode = "similar"
             out = explained_similar(self.catalog, seed_id, attributes=self.attributes,
-                                    filters=filters, k=pool_k, max_per_artist=max_per_artist)
+                                    filters=filters, k=pool_k, max_per_artist=max_per_artist,
+                                    hub=self._hub("audio"))
         else:
             mode = "search"
             out = explained_search(
@@ -259,7 +279,7 @@ class Recommender:
                 max_per_artist=max_per_artist,
                 boosts=applied.boosts if applied else (),
                 similar_to=applied.similar_to if applied else None,
-                min_z=self.min_match_z, hide_weak=False,
+                min_z=self.min_match_z, hide_weak=False, hub=self._hub("text"),
             )
         pool, hidden_weak = out.results, 0
         if not show_weak:
@@ -289,6 +309,10 @@ class Recommender:
                             [r.track_id for r in picked])
         return [dataclasses.replace(r, evidence={**r.evidence, "sound_match": words[r.track_id]})
                 for r in picked]
+
+    def _hub(self, path: str):
+        """Hub correction for one path ("text" = mood search, "audio" = seed)."""
+        return adjustment(self.hubness, path, self.hub_weight)
 
     def _rerank(self, pool: list, k: int) -> list:
         """Pick ``k`` of ``pool`` with MMR; similarity ranks and scores are untouched."""
