@@ -18,7 +18,7 @@ import numpy as np
 
 from recommendation_engine.attributes import LABELS, load_attributes
 from recommendation_engine.diversity import DEFAULT_LAMBDA, DEFAULT_POOL, mmr_rerank
-from recommendation_engine.errors import IndexCorruptError
+from recommendation_engine.errors import IndexCorruptError, RecommenderError
 from recommendation_engine.evidence import (
     MIN_MATCH_Z,
     explained_blend,
@@ -40,7 +40,7 @@ from recommendation_engine.hubness import (
 )
 from recommendation_engine.index import load_index
 from recommendation_engine.intents import QueryInterpreter, read_query
-from recommendation_engine.similarity import Catalog
+from recommendation_engine.similarity import Catalog, similar_to
 
 #: Upper bound on results per request; the design target is 10.
 MAX_K = 50
@@ -98,7 +98,8 @@ class Recommender:
                  interpreter: QueryInterpreter | None = None,
                  min_match_z: float | None = None,
                  hubness: HubPenalties | None = None,
-                 hub_weight: float = DEFAULT_HUB_WEIGHT) -> None:
+                 hub_weight: float = DEFAULT_HUB_WEIGHT,
+                 neighbours=similar_to, vector_backend: str = "numpy") -> None:
         self.catalog = catalog
         self.attributes = attributes
         self.encoder = encoder
@@ -114,14 +115,34 @@ class Recommender:
         self.hubness = hubness
         #: 0.5 ranks like CSLS; 0 switches hub correction off.
         self.hub_weight = validate_weight(hub_weight)
+        #: Seed-song retrieval: exact NumPy cosine, or ``PgVectorStore.similar_to``.
+        self.neighbours = neighbours
+        self.vector_backend = vector_backend
+        if vector_backend != "numpy" and self._hub("audio") is not None:
+            # PgVectorStore orders by plain cosine distance; serving it with audio hub
+            # penalties would silently drop the correction for seed songs.
+            raise RecommenderError(
+                "hub correction for similar songs is not implemented on pgvector; "
+                "set HUB_WEIGHT=0 or VECTOR_BACKEND=numpy")
         # Torch modules are not documented as safe for concurrent forward passes;
         # text encoding is ~15 ms, so serialising it costs little.
         self._encode_lock = threading.Lock()
 
     @classmethod
     def from_index(cls, index_dir, *, device: str = "cpu", interpret: bool = True,
-                   hub_weight: float = DEFAULT_HUB_WEIGHT) -> "Recommender":
+                   hub_weight: float = DEFAULT_HUB_WEIGHT, vector_backend: str = "numpy",
+                   pgvector_url: str | None = None) -> "Recommender":
         catalog = load_index(index_dir)
+        neighbours = similar_to
+        if vector_backend == "pgvector":
+            from recommendation_engine.pgvector_store import PgVectorStore
+
+            store = PgVectorStore.from_url(pgvector_url or "", catalog.space)
+            store.verify_matches(catalog)  # refuse to serve a stale copy of the index
+            neighbours = store.similar_to
+        elif vector_backend != "numpy":
+            raise RecommenderError(
+                f"VECTOR_BACKEND must be 'numpy' or 'pgvector', got {vector_backend!r}")
         try:
             attributes = load_attributes(index_dir, catalog)
         except IndexCorruptError:
@@ -140,7 +161,8 @@ class Recommender:
         interpreter = (QueryInterpreter.load(encoder.embed_text, catalog.space.describe())
                        if interpret else None)
         recommender = cls(catalog, attributes, encoder, interpreter=interpreter,
-                          min_match_z=MIN_MATCH_Z, hubness=hubness, hub_weight=hub_weight)
+                          min_match_z=MIN_MATCH_Z, hubness=hubness, hub_weight=hub_weight,
+                          neighbours=neighbours, vector_backend=vector_backend)
         # The first forward pass pays one-off setup (~1.4 s measured on CPU); pay it
         # at startup so the first user's search meets the latency target.
         recommender.encode("warm-up")
@@ -270,7 +292,7 @@ class Recommender:
             mode = "similar"
             out = explained_similar(self.catalog, seed_id, attributes=self.attributes,
                                     filters=filters, k=pool_k, max_per_artist=max_per_artist,
-                                    hub=self._hub("audio"))
+                                    hub=self._hub("audio"), neighbours=self.neighbours)
         else:
             mode = "search"
             out = explained_search(

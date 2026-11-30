@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from api.service import Recommender
+from recommendation_engine.errors import RecommenderError
 from recommendation_engine.hubness import HubPenalties
 from recommendation_engine.similarity import cosine_scores
 
@@ -102,3 +103,15 @@ def test_blend_corrects_both_steps_and_reports_raw_cosines(catalog):
 def test_invalid_weight_is_refused(catalog):
     with pytest.raises(ValueError):
         make(catalog, weight=2.0)
+
+
+def test_pgvector_with_audio_hub_correction_is_refused_not_silently_uncorrected(catalog):
+    def store_neighbours(catalog, track_id, *, k, exclude, max_per_artist):
+        raise AssertionError("never reached")
+
+    with pytest.raises(RecommenderError, match="pgvector"):
+        Recommender(catalog, None, Encoder(catalog.space), hubness=PENALTIES,
+                    neighbours=store_neighbours, vector_backend="pgvector")
+    # With hub correction switched off, pgvector serves as before.
+    Recommender(catalog, None, Encoder(catalog.space), hubness=PENALTIES, hub_weight=0.0,
+                neighbours=store_neighbours, vector_backend="pgvector")
