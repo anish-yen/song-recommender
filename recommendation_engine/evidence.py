@@ -8,8 +8,9 @@ Rules, from the project's README:
 
 1. ``match`` is always present and always true: the result's rank and cosine
    similarity against the query or seed.
-2. An attribute is a *reason* (``filters_passed``) only when a filter the user
-   applied actually kept the track.
+2. An attribute is a *reason* only when it changed the result: a filter the user
+   applied actually kept the track (``filters_passed``), or a measured value
+   fitted the query interpretation and raised the track (``boosts``).
 3. Agreement is reported as agreement, never as the cause of the ranking:
    ``query_agreement`` when a word in the search names a value the tagger also
    found, ``shared_with_seed`` when a similar song shares the seed's attributes.
@@ -172,12 +173,39 @@ def _agreement(
 
 
 @dataclasses.dataclass(frozen=True)
+class Boost:
+    """Raise tracks whose *measured* energy band or tempo fits the search by ``amount``.
+
+    A ranking nudge, never a filter: a track without that measurement is neither
+    boosted nor hidden. ``value`` is a band for energy, ``(low, high)`` BPM for tempo.
+    """
+
+    attribute: str  # "energy" | "tempo"
+    value: str | tuple[float | None, float | None]
+    amount: float
+
+    def fits(self, attrs: dict[str, dict[str, object]]) -> object | None:
+        """The track's measured value when it fits (a band or a BPM), else ``None``."""
+        if self.attribute == "energy":
+            percentile = attrs.get("energy", {}).get("value")
+            band = None if percentile is None else energy_band(percentile)
+            return band if band == self.value else None
+        bpm = attrs.get("tempo", {}).get("bpm")
+        low, high = self.value
+        if bpm is None or (low is not None and bpm < low) or (high is not None and bpm > high):
+            return None
+        return bpm
+
+
+@dataclasses.dataclass(frozen=True)
 class ExplainedResults:
     results: list[Recommendation]
     #: Tracks a filter hid because their estimate did not match.
     hidden_mismatch: int = 0
     #: Tracks a filter hid because their estimate is unknown.
     hidden_unknown: int = 0
+    #: Top-``k`` tracks hidden as weak matches (``min_z`` with ``hide_weak``).
+    hidden_weak: int = 0
 
 
 def track_estimates(attrs: dict[str, dict[str, object]]) -> dict[str, object]:
@@ -248,6 +276,7 @@ def _with_evidence(
     outcome: FilterOutcome | None,
     seed_attrs: tuple[dict[str, object], dict[str, object]] | None = None,
     terms: list[dict[str, str]] | None = None,
+    boosts: tuple[Boost, ...] = (),
 ) -> list[Recommendation]:
     explained = []
     for rank, rec in enumerate(results, start=1):
@@ -271,6 +300,14 @@ def _with_evidence(
             agreed = _agreement(terms or [], estimates, evidence.get("filters_passed", []))
             if agreed:
                 evidence["query_agreement"] = {"kind": ESTIMATE_KIND, "terms": agreed}
+            fitted = [(b, b.fits(attrs)) for b in boosts]
+            if any(measured is not None for _, measured in fitted):
+                evidence["boosts"] = [
+                    {"attribute": b.attribute, "kind": MEASURED_KIND, "measured": measured,
+                     "wanted": list(b.value) if b.attribute == "tempo" else b.value,
+                     "amount": b.amount}
+                    for b, measured in fitted if measured is not None
+                ]
         explained.append(dataclasses.replace(rec, evidence=evidence))
     return explained
 
@@ -290,6 +327,16 @@ def _filter(
     return apply_filters(catalog.track_ids, attributes, filters)
 
 
+#: A text search result must score at least this many standard deviations above the
+#: catalog's mean cosine for that query, or it is hidden as a weak match: a track
+#: that resembles the search no more than a typical track does. Relative, because
+#: CLAP's text-to-audio cosines sit at different levels for different queries. A
+#: testing guess: on the 11-track starter catalog every evaluation query kept 1-4 of
+#: its top 5 (usually 2); 1.5 left 42 of 82 queries with nothing. Unmeasured on FMA,
+#: where a top 10 drawn from ~8,000 tracks should rarely come near it.
+MIN_MATCH_Z = 1.0
+
+
 def explained_search(
     catalog: Catalog,
     query_vector: np.ndarray,
@@ -300,21 +347,59 @@ def explained_search(
     k: int = 10,
     query_space: EmbeddingSpace | None = None,
     max_per_artist: int | None = None,
+    boosts: tuple[Boost, ...] = (),
+    similar_to: str | None = None,
+    min_z: float | None = None,
+    hide_weak: bool = True,
 ) -> ExplainedResults:
-    """Mood search with filters applied before the ``k`` cut, plus evidence."""
+    """Mood search with filters applied before the ``k`` cut, plus evidence.
+
+    The query interpretation (``intents.py``) arrives already applied: ``boosts``
+    nudge tracks whose measured energy or tempo fits, and ``similar_to`` names the
+    labelled search whose sound was blended into ``query_vector``. Both are
+    recorded in the evidence so the reason can say so. With ``min_z``, results
+    whose cosine is below ``mean + min_z * std`` of the whole catalog's cosines are
+    weak matches: dropped and counted in ``hidden_weak``, or with ``hide_weak=False``
+    kept and marked (``match["weak"]``). A boost never rescues one.
+    """
     outcome = _filter(catalog, attributes, filters)
     excluded = outcome.excluded if outcome else frozenset()
+    if attributes is None:
+        boosts = ()
+    bonus = None
+    if boosts:
+        bonus = np.array([
+            sum(b.amount for b in boosts if b.fits(attributes.get(t, {})) is not None)
+            for t in catalog.track_ids
+        ], dtype=np.float32)
     results = search(catalog, query_vector, k=k, query_space=query_space,
-                     exclude=excluded, max_per_artist=max_per_artist)
+                     exclude=excluded, max_per_artist=max_per_artist, bonus=bonus)
+    weak: set[str] = set()
+    if min_z is not None and results:
+        scores = cosine_scores(query_vector, catalog.vectors)
+        spread = float(scores.std())
+        if spread > 1e-9:  # every track scores the same: nothing stands out to cut
+            floor = float(scores.mean()) + min_z * spread
+            weak = {r.track_id for r in results if r.similarity < floor}
+    hidden_weak = len(weak) if hide_weak else 0
+    if hide_weak:
+        results = [r for r in results if r.track_id not in weak]
+    match: dict[str, object] = {"kind": "query", "query": query_text}
+    if similar_to:
+        match["similar_to"] = similar_to
     explained = _with_evidence(
-        results, match={"kind": "query", "query": query_text},
+        results, match=match,
         candidates=len(catalog) - len(excluded), attributes=attributes, outcome=outcome,
-        terms=query_terms(query_text),
+        terms=query_terms(query_text), boosts=boosts,
     )
+    for r in explained:
+        if r.track_id in weak:
+            r.evidence["match"]["weak"] = True
     return ExplainedResults(
         explained,
         hidden_mismatch=len(outcome.mismatched) if outcome else 0,
         hidden_unknown=len(outcome.unknown) if outcome else 0,
+        hidden_weak=hidden_weak,
     )
 
 
@@ -363,6 +448,7 @@ def explained_blend(
     neighborhood: int = 200,
     query_space: EmbeddingSpace | None = None,
     max_per_artist: int | None = None,
+    similar_to: str | None = None,
 ) -> ExplainedResults:
     """A seed and a search together: the seed picks the neighbourhood, the words rank it.
 
@@ -371,6 +457,10 @@ def explained_blend(
     sounds like the seed, and among those it is the best match for the words. A
     catalog-wide sum of z-scored cosines let in compromise tracks that matched
     neither (FMA-small: median worst seed rank 1,421 of 7,992 in a top 10).
+
+    ``similar_to`` names the labelled search whose sound ``intents.py`` blended into
+    ``query_vector``, as in ``explained_search``. Interpretation boosts are not
+    applied here yet.
     """
     hood = explained_similar(catalog, seed_id, attributes=attributes, filters=filters,
                              k=neighborhood)
@@ -394,6 +484,8 @@ def explained_blend(
             "seed_rank": seed_match["rank"], "seed_of": seed_match["of"],
             "seed_similarity": seed_match["similarity"],
         }
+        if similar_to:
+            evidence["match"]["similar_to"] = similar_to
         agreed = _agreement(terms, evidence.get("estimates", {}),
                             evidence.get("filters_passed", []))
         if agreed:
@@ -482,6 +574,14 @@ def summarize(evidence: dict[str, object]) -> list[str]:
             _describe_filter(e) for e in evidence["filters_passed"]
         )
     lines = [f"Why: {why}"]
+    if match.get("weak"):
+        lines.append("Weak match: sounds no closer to the search than a typical track")
+    if "similar_to" in match:
+        lines.append(f"Search read as similar to \"{match['similar_to']}\" "
+                     "(the sound of similar searches added to your words)")
+    if "boosts" in evidence:
+        lines.append(_capitalize(_describe_boosts(evidence["boosts"]))
+                     + ", ranked a little higher")
     if "sound_match" in evidence:
         lines.append("Word associations (audio model, each word scored alone; not the "
                      "full-query score): " + " · ".join(_describe_words(evidence["sound_match"])))
@@ -509,6 +609,16 @@ def summarize(evidence: dict[str, object]) -> list[str]:
     return lines
 
 
+def _describe_boost(boost: dict[str, object]) -> str:
+    if boost["attribute"] == "energy":
+        return f"{boost['measured']} energy"
+    return f"{boost['measured']:.0f} BPM"
+
+
+def _describe_boosts(boosts: list[dict[str, object]]) -> str:
+    return "fits your search: " + ", ".join(_describe_boost(b) for b in boosts) + " (measured)"
+
+
 def _describe_term(term: dict[str, str]) -> str:
     if term["term"] == term["value"]:
         return f"\"{term['term']}\""
@@ -523,7 +633,7 @@ def _capitalize(text: str) -> str:
 class _Fact:
     """One clause a why line may state. Equal facts read identically."""
 
-    group: str  # "filter" | "agree" | "shared_est" | "shared_meas" | "words" | "est" | "meas" | "tempo"
+    group: str  # "filter" | "boost" | "agree" | "shared_est" | "shared_meas" | "words" | "est" | "meas" | "tempo"
     text: str
 
 
@@ -534,16 +644,21 @@ def _estimate_values(est: dict[str, object]) -> list[str]:
 def _facts(evidence: dict[str, object]) -> list[_Fact]:
     """Every clause the evidence supports, one atomic fact each, in display order.
 
-    The lead is the strongest true statement: filters that kept the track, else
-    search words the tagger agrees with, else what a similar song shares with its
-    seed. The track's own known attributes follow, minus any the lead already named.
+    The lead is the strongest true statement: filters that kept the track and
+    measured values that earned an interpretation boost, else search words the
+    tagger agrees with, else what a similar song shares with its seed. The track's
+    own known attributes follow, minus any the lead already named.
     """
     facts: list[_Fact] = []
     named: set[str] = set()
-    if "filters_passed" in evidence:
-        for entry in evidence["filters_passed"]:
-            facts.append(_Fact("filter", _describe_filter(entry)))
-            named.add("tempo_bpm" if entry["attribute"] == "tempo" else entry["attribute"])
+    for entry in evidence.get("filters_passed", []):
+        facts.append(_Fact("filter", _describe_filter(entry)))
+        named.add("tempo_bpm" if entry["attribute"] == "tempo" else entry["attribute"])
+    for boost in evidence.get("boosts", []):
+        facts.append(_Fact("boost", _describe_boost(boost)))
+        named.add("tempo_bpm" if boost["attribute"] == "tempo" else boost["attribute"])
+    if facts:
+        pass
     elif "query_agreement" in evidence:
         for term in evidence["query_agreement"]["terms"]:
             facts.append(_Fact("agree", _describe_term(term)))
@@ -580,6 +695,8 @@ def _render(facts: list[_Fact], anchor: str | None = None, moved: bool = False) 
     lead = []
     if texts("filter"):
         lead.append(", ".join(texts("filter")))
+    if texts("boost"):
+        lead.append("fits your search: " + ", ".join(texts("boost")) + " (measured)")
     if texts("agree"):
         lead.append(f"matches {', '.join(texts('agree'))} in your search (model estimate)")
     if texts("shared_est"):
@@ -610,28 +727,37 @@ def _moved(evidence: dict[str, object]) -> bool:
 def _anchor(match: dict[str, object], *, compact: bool = False) -> str:
     """The actual ranking contribution: where the similarity put this track.
 
-    ``compact`` leaves out what a list summary already says (the query, the seed).
+    ``compact`` leaves out what a list summary already says (the query, the seed,
+    what the query was read as). A weak match is per track, so it is always said.
     """
     rank, of = match["rank"], match["of"]
+    read_as = _read_as(match)
     if match["kind"] == "query":
-        return f"#{rank} of {of:,} by sound" if compact else f"#{rank} of {of:,} for \"{match['query']}\""
+        anchor = (f"#{rank} of {of:,} by sound" if compact
+                  else f"#{rank} of {of:,} for \"{match['query']}\"{read_as}")
+        return anchor + (" (weak match)" if match.get("weak") else "")
     if match["kind"] == "seed":
         tail = "" if compact else f" to {match['seed_title']}"
         return f"#{rank} of {of:,} closest in sound{tail}"
     if compact:
         return f"#{rank} for your words, #{match['seed_rank']} closest to the seed"
-    return (f"#{rank} for \"{match['query']}\" among the {of:,} songs "
+    return (f"#{rank} for \"{match['query']}\"{read_as} among the {of:,} songs "
             f"closest to {match['seed_title']} (#{match['seed_rank']} closest)")
+
+
+def _read_as(match: dict[str, object]) -> str:
+    """The labelled search whose sound ``intents.py`` blended into the query, if any."""
+    return f", read as similar to \"{match['similar_to']}\"" if match.get("similar_to") else ""
 
 
 def _context(match: dict[str, object]) -> str:
     """What every result in a list was ranked on: the opening of its summary."""
     if match["kind"] == "query":
-        return f"Ranked by how closely each song sounds like \"{match['query']}\""
+        return f"Ranked by how closely each song sounds like \"{match['query']}\"{_read_as(match)}"
     if match["kind"] == "seed":
         return f"Ranked by how close each song sounds to {match['seed_title']}"
     return (f"The {match['of']:,} songs that sound closest to {match['seed_title']}, "
-            f"ranked by how closely each sounds like \"{match['query']}\"")
+            f"ranked by how closely each sounds like \"{match['query']}\"{_read_as(match)}")
 
 
 def short_reason(evidence: dict[str, object]) -> str:

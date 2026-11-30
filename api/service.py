@@ -1,10 +1,11 @@
 """The logic behind the HTTP routes, with no HTTP in it.
 
-``Recommender`` holds one loaded catalog, its attribute estimates, and one text
-encoder, and answers the three questions the frontend asks: mood search, similar
-songs, and the two combined. Everything ranking-related is delegated to
-``recommendation_engine``; this module only chooses the path, validates the request,
-and shapes results for the frontend.
+``Recommender`` holds one loaded catalog, its attribute estimates, one text
+encoder, and an optional query interpreter, and answers the three questions the
+frontend asks: mood search, similar songs, and the two combined. Everything
+ranking-related is delegated to ``recommendation_engine``; this module only reads
+the query (``intents.py``), chooses the path, validates the request, and shapes
+results for the frontend.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from recommendation_engine.attributes import LABELS, load_attributes
 from recommendation_engine.diversity import DEFAULT_LAMBDA, DEFAULT_POOL, mmr_rerank
 from recommendation_engine.errors import IndexCorruptError
 from recommendation_engine.evidence import (
+    MIN_MATCH_Z,
     explained_blend,
     explained_search,
     explained_similar,
@@ -29,6 +31,7 @@ from recommendation_engine.evidence import (
     track_measurements,
 )
 from recommendation_engine.filters import ENERGY_BANDS, TEMPO_LIMITS, AttributeFilters
+from recommendation_engine.intents import QueryInterpreter, read_query
 from recommendation_engine.index import load_index
 from recommendation_engine.similarity import Catalog
 
@@ -68,6 +71,9 @@ class Answer:
     hidden_unknown: int = 0
     #: What the list was ranked on and what every result shares (``list_reasons``).
     summary: str = ""
+    hidden_weak: int = 0
+    #: What the query was read as (``intents.apply``); empty when nothing was inferred.
+    interpreted: list[dict[str, object]] = dataclasses.field(default_factory=list)
 
 
 def _similarities(mode: str, rec) -> dict[str, float]:
@@ -81,18 +87,27 @@ class Recommender:
     """One catalog plus one encoder, shared by every request in the process."""
 
     def __init__(self, catalog: Catalog, attributes, encoder, *,
-                 diversity: float = DEFAULT_LAMBDA) -> None:
+                 diversity: float = DEFAULT_LAMBDA,
+                 interpreter: QueryInterpreter | None = None,
+                 min_match_z: float | None = None) -> None:
         self.catalog = catalog
         self.attributes = attributes
         self.encoder = encoder
         #: MMR weight on relevance; 1.0 switches the diversity rerank off.
         self.diversity = diversity
+        #: Reads situations ("gym") as a sound plus energy and tempo boosts; ``None``
+        #: sends every query to CLAP exactly as typed.
+        self.interpreter = interpreter
+        #: Text-search results this far below the catalog's typical match are hidden
+        #: (``evidence.MIN_MATCH_Z``); ``None`` keeps every result.
+        self.min_match_z = min_match_z
         # Torch modules are not documented as safe for concurrent forward passes;
         # text encoding is ~15 ms, so serialising it costs little.
         self._encode_lock = threading.Lock()
 
     @classmethod
-    def from_index(cls, index_dir, *, device: str = "cpu") -> "Recommender":
+    def from_index(cls, index_dir, *, device: str = "cpu",
+                   interpret: bool = True) -> "Recommender":
         catalog = load_index(index_dir)
         try:
             attributes = load_attributes(index_dir, catalog)
@@ -102,10 +117,17 @@ class Recommender:
             attributes = None
         from recommendation_engine.embeddings import ClapEncoder
 
-        recommender = cls(catalog, attributes, ClapEncoder(space=catalog.space, device=device))
+        encoder = ClapEncoder(space=catalog.space, device=device)
+        # Builds its vector cache on the first start (~30 s on CPU), then loads it.
+        interpreter = (QueryInterpreter.load(encoder.embed_text, catalog.space.describe())
+                       if interpret else None)
+        recommender = cls(catalog, attributes, encoder, interpreter=interpreter,
+                          min_match_z=MIN_MATCH_Z)
         # The first forward pass pays one-off setup (~1.4 s measured on CPU); pay it
         # at startup so the first user's search meets the latency target.
         recommender.encode("warm-up")
+        if interpreter is not None:
+            interpreter.interpret("warm-up")
         return recommender
 
     # ------------------------------------------------------------------ lookups
@@ -184,6 +206,9 @@ class Recommender:
         k: int = 10,
         max_per_artist: int | None = None,
         seed_neighborhood: int = SEED_NEIGHBORHOOD,
+        infer: bool = True,
+        ignore_inferred: tuple[str, ...] = (),
+        show_weak: bool = False,
     ) -> Answer:
         query = (query or "").strip()
         if not query and not seed_id:
@@ -200,24 +225,48 @@ class Recommender:
         if seed_id:
             self.catalog.position_of(seed_id)  # 404 before any encoding work
 
+        applied = None
+        if query:
+            query_vector, applied = read_query(
+                query, filters, encode=self.encode,
+                interpreter=self.interpreter if infer else None,
+                ignore=tuple(ignore_inferred), measurable=self.attributes is not None)
+        interpreted = applied.interpreted if applied else []
+
         # Retrieve a pool, then let the diversity rerank choose the final ``k``.
         pool_k = max(k, CANDIDATE_POOL)
         if query and seed_id:
             mode = "blend"
-            out = explained_blend(self.catalog, self.encode(query), seed_id, query_text=query,
+            out = explained_blend(self.catalog, query_vector, seed_id, query_text=query,
                                   attributes=self.attributes, filters=filters, k=pool_k,
                                   neighborhood=seed_neighborhood,
-                                  query_space=self.encoder.space, max_per_artist=max_per_artist)
+                                  query_space=self.encoder.space, max_per_artist=max_per_artist,
+                                  similar_to=applied.similar_to if applied else None)
+            # The interpreted sound ranks the seed's neighbourhood, but the energy and
+            # tempo boosts are not applied to blends yet: say so.
+            interpreted = [{**e, "status": "unavailable"}
+                           if e["attribute"] in ("energy", "tempo") and e["status"] == "applied"
+                           else e for e in interpreted]
         elif seed_id:
             mode = "similar"
             out = explained_similar(self.catalog, seed_id, attributes=self.attributes,
                                     filters=filters, k=pool_k, max_per_artist=max_per_artist)
         else:
             mode = "search"
-            out = explained_search(self.catalog, self.encode(query), query_text=query,
-                                   attributes=self.attributes, filters=filters, k=pool_k,
-                                   query_space=self.encoder.space, max_per_artist=max_per_artist)
-        picked = self._with_word_associations(self._rerank(out.results, k), query)
+            out = explained_search(
+                self.catalog, query_vector, query_text=query, attributes=self.attributes,
+                filters=filters, k=pool_k, query_space=self.encoder.space,
+                max_per_artist=max_per_artist,
+                boosts=applied.boosts if applied else (),
+                similar_to=applied.similar_to if applied else None,
+                min_z=self.min_match_z, hide_weak=False,
+            )
+        pool, hidden_weak = out.results, 0
+        if not show_weak:
+            # Counted over the top ``k`` a plain ranking would show, not the whole pool.
+            hidden_weak = sum(1 for r in pool[:k] if r.evidence["match"].get("weak"))
+            pool = [r for r in pool if not r.evidence["match"].get("weak")]
+        picked = self._with_word_associations(self._rerank(pool, k), query)
         reasons = list_reasons([r.evidence for r in picked])
         results = [
             Ranked(r.track_id, self.catalog.metadata[r.track_id], r.similarity,
@@ -225,7 +274,7 @@ class Recommender:
             for r, line in zip(picked, reasons.lines)
         ]
         return Answer(mode, results, out.hidden_mismatch, out.hidden_unknown,
-                      summary=reasons.summary)
+                      summary=reasons.summary, hidden_weak=hidden_weak, interpreted=interpreted)
 
     def _with_word_associations(self, picked: list, query: str) -> list:
         """Each search word's catalog standing for the returned tracks only.

@@ -23,6 +23,15 @@ test('closeness travels only with a combined search', () => {
   assert.equal('seed_neighborhood' in buildRecommendationRequest({ query: 'sad', closeness: 'close' }).payload, false);
 });
 
+test('removed interpretation parts and show-weak reach the engine, unknown parts do not', () => {
+  const { payload } = buildRecommendationRequest({ query: 'gym', ignore_inferred: ['energy', 'mood', 'tempo'], show_weak: true });
+  assert.deepEqual(payload.ignore_inferred, ['energy', 'tempo']);
+  assert.equal(payload.show_weak, true);
+  const plain = buildRecommendationRequest({ query: 'gym', ignore_inferred: 'energy', show_weak: 'yes' }).payload;
+  assert.equal('ignore_inferred' in plain, false);
+  assert.equal('show_weak' in plain, false);
+});
+
 test('an empty request is refused before reaching the engine', () => {
   assert.match(buildRecommendationRequest({ query: '   ', seed: null }).error, /seed song/);
   assert.match(buildRecommendationRequest({}).error, /seed song/);
