@@ -151,8 +151,16 @@ three rounds on this branch:
    the same model in-process with `llama-cpp-python` took 5.7 s, and no prebuilt Windows GPU build
    supports Gemma 3), and every machine needs Ollama. `gemma3:1b` was no answer: 8/20 activities,
    8 of 82 replies cut off mid-JSON, and still ~5 s on CPU.
-3. **Distillation (current).** The language model labels searches once, offline; at search time
-   a sentence model reads a query from the nearest labelled ones.
+3. **Distillation.** The language model labels searches once, offline; at search time a
+   sentence model reads a query from the nearest labelled ones. ~5 ms, but on a test set written
+   by a separate model (Dolphin 3) it read 68% of energy searches right against gemma's 96%,
+   and missed negations ("no slow songs") and single shared words ("down tempo").
+4. **gemma3:4b in-process (current default).** `intent_llm.py` runs the model through
+   `llama-cpp-python` (prebuilt CPU wheels, 2.5 GB GGUF from Hugging Face on first use): no
+   Ollama. ~5.5–6.5 s per new search on CPU, cached per search; the distilled reader answers
+   whenever gemma cannot load or a reply cannot be read (`QUERY_READER=distilled` forces it).
+   Speed is the open problem: a GPU build of llama-cpp-python, or a GPU server, is needed to
+   meet the 2 s target.
 
 **Fix.** Translate a search into what the engine already handles — the *constrained* query
 space — and **show** the translation so the user can undo it (the same explainability rule as

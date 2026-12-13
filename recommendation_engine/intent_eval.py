@@ -166,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interpret-only", action="store_true",
                         help="recognition only; no index needed")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--reader", choices=("gemma", "distilled"), default="distilled",
+                        help="query reader to evaluate (gemma falls back to distilled)")
     args = parser.parse_args(argv)
 
     from .config import DEFAULT_SPACE
@@ -182,7 +184,11 @@ def main(argv: list[str] | None = None) -> int:
             attributes = load_attributes(args.index_dir, catalog)
             space = catalog.space
         encoder = ClapEncoder(space=space, device=args.device)
-        interpreter = QueryInterpreter.load(encoder.embed_text, encoder.space.describe())
+        from .intent_llm import load_reader
+
+        interpreter, reader = load_reader(encoder.embed_text, encoder.space.describe(),
+                                          reader=args.reader)
+        print(f"query reader: {reader}", file=sys.stderr)
         rows = recognition(interpreter, load_queries(args.queries))
         if catalog is not None:
             ranking(catalog, attributes, encoder, interpreter, rows, args.k)

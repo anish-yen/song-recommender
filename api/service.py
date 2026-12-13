@@ -27,7 +27,7 @@ from recommendation_engine.evidence import (
     track_measurements,
 )
 from recommendation_engine.filters import ENERGY_BANDS, TEMPO_LIMITS, AttributeFilters, apply_filters
-from recommendation_engine.intents import Applied, QueryInterpreter, read_query
+from recommendation_engine.intents import Applied, read_query
 from recommendation_engine.index import load_index
 from recommendation_engine.similarity import Catalog, cosine_scores, rank_by_score
 
@@ -73,14 +73,16 @@ class Recommender:
     """One catalog plus one encoder, shared by every request in the process."""
 
     def __init__(self, catalog: Catalog, attributes, encoder, *,
-                 interpreter: QueryInterpreter | None = None,
-                 min_match_z: float | None = None) -> None:
+                 interpreter=None, min_match_z: float | None = None) -> None:
         self.catalog = catalog
         self.attributes = attributes
         self.encoder = encoder
-        #: Reads situations ("gym") as a sound plus energy and tempo boosts; ``None``
-        #: sends every query to CLAP exactly as typed.
+        #: Reads situations ("gym") as a sound plus energy and tempo boosts (anything
+        #: with ``interpret``: ``QueryInterpreter`` or ``intent_llm.FallbackReader``);
+        #: ``None`` sends every query to CLAP exactly as typed.
         self.interpreter = interpreter
+        #: Which reader ``interpreter`` is, for /health: "gemma", "distilled" or None.
+        self.reader: str | None = None
         #: Text-search results this far below the catalog's typical match are hidden
         #: (``evidence.MIN_MATCH_Z``); ``None`` keeps every result.
         self.min_match_z = min_match_z
@@ -89,8 +91,8 @@ class Recommender:
         self._encode_lock = threading.Lock()
 
     @classmethod
-    def from_index(cls, index_dir, *, device: str = "cpu",
-                   interpret: bool = True) -> "Recommender":
+    def from_index(cls, index_dir, *, device: str = "cpu", interpret: bool = True,
+                   reader: str = "gemma") -> "Recommender":
         catalog = load_index(index_dir)
         try:
             attributes = load_attributes(index_dir, catalog)
@@ -99,18 +101,22 @@ class Recommender:
             # and reasons fall back to the similarity match alone.
             attributes = None
         from recommendation_engine.embeddings import ClapEncoder
+        from recommendation_engine.intent_llm import load_reader
 
         encoder = ClapEncoder(space=catalog.space, device=device)
-        # Builds its vector cache on the first start (~30 s on CPU), then loads it.
-        interpreter = (QueryInterpreter.load(encoder.embed_text, catalog.space.describe())
-                       if interpret else None)
-        recommender = cls(catalog, attributes, encoder, interpreter=interpreter,
-                          min_match_z=MIN_MATCH_Z)
+        recommender = cls(catalog, attributes, encoder, min_match_z=MIN_MATCH_Z)
+        if interpret:
+            # gemma3:4b in-process, with the distilled reader as fallback (or alone if
+            # gemma cannot load). The first start downloads the model (~2.5 GB) and
+            # builds the distilled reader's vector cache (~30 s on CPU). Sound texts go
+            # through the same lock as queries: CLAP is shared.
+            recommender.interpreter, recommender.reader = load_reader(
+                recommender.encode_texts, catalog.space.describe(), reader=reader)
         # The first forward pass pays one-off setup (~1.4 s measured on CPU); pay it
         # at startup so the first user's search meets the latency target.
         recommender.encode("warm-up")
-        if interpreter is not None:
-            interpreter.interpret("warm-up")
+        if recommender.interpreter is not None:
+            recommender.interpreter.interpret("warm-up")
         return recommender
 
     # ------------------------------------------------------------------ lookups
@@ -177,8 +183,11 @@ class Recommender:
     # ---------------------------------------------------------------- ranking
 
     def encode(self, text: str) -> np.ndarray:
+        return self.encode_texts([text])[0]
+
+    def encode_texts(self, texts) -> np.ndarray:
         with self._encode_lock:
-            return self.encoder.embed_text([text])[0]
+            return self.encoder.embed_text(texts)
 
     def recommend(
         self,

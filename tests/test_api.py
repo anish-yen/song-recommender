@@ -279,6 +279,12 @@ class TestQueryInterpretation:
                 "query": "gym", "ignore_inferred": ["mood"]})
         assert response.status_code == 422
 
+    def test_health_names_the_reader_in_use(self, catalog):
+        rec = Recommender(catalog, ATTRS, StubEncoder(), interpreter=StubInterpreter())
+        rec.reader = "distilled"  # what from_index sets when gemma cannot load
+        with TestClient(create_app(rec)) as c:
+            assert c.get("/health").json()["queryReader"] == "distilled"
+
     def test_missing_attributes_never_turn_a_search_into_an_error(self, serve):
         with serve(attributes=None) as c:
             response = c.post("/recommendations", json={"query": "toward a", "k": 4})

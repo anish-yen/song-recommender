@@ -19,6 +19,11 @@ dependencies = [
     "librosa>=1.0",
     "fastapi>=0.115",
     "uvicorn>=0.30",
+    # Reads searches with gemma3:4b in-process (intent_llm.py); the model file comes
+    # from Hugging Face on first use. Prebuilt CPU wheels (below) cover Windows, Linux
+    # and Apple-silicon macOS; Intel Macs have none and use the distilled reader.
+    "llama-cpp-python==0.3.19; sys_platform != 'darwin' or platform_machine == 'arm64'",
+    "huggingface-hub>=0.23",
 ]
 
 [dependency-groups]
@@ -31,6 +36,16 @@ dev = [
 # Plain dependency environment: modules are imported from the repo root rather
 # than installed, so there is no build backend to configure.
 package = false
+
+# llama-cpp-python's own index of prebuilt CPU wheels; PyPI has only the source,
+# which needs a C++ compiler. Explicit: used for that package only.
+[[tool.uv.index]]
+name = "llama-cpp-cpu"
+url = "https://abetlen.github.io/llama-cpp-python/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+llama-cpp-python = { index = "llama-cpp-cpu" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

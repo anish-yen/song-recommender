@@ -77,9 +77,10 @@ graded by listeners** — follow the [evaluation guide](recommendation_engine/EV
 before claiming it. Known weaknesses: on 40 tracks a few "hub" tracks topped unrelated queries
 (gone at 800 tracks: 16 genre queries, 16 different #1s); words like "without" are not enforced
 (use the vocals filter); and CLAP understands sounds, not situations, so "music for the gym" on
-its own barely moves the ranking. The `feature/query-space-mapping` branch reads each search
-from the most similar searches a local language model labelled offline, into a sound plus
-energy and tempo **boosts** shown as removable chips; ~5 ms a search, no GPU
+its own barely moves the ranking. The `feature/query-space-mapping` branch has gemma3:4b read
+each search in-process (llama-cpp-python, no Ollama; 2.5 GB download on first start) into a
+sound plus energy and tempo **boosts** shown as removable chips. That takes ~6 s per new search
+on a laptop CPU; a reader distilled from the same model (~5 ms, less accurate) is the fallback
 ([results and limits](recommendation_engine/PLAN.md#query-interpretation-general--constrained-query-space)).
 [REVIEW.md](REVIEW.md) tracks architectural findings; R3 and R5 remain open.
 

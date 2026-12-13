@@ -25,7 +25,7 @@ Implementation plan and verified constraints: [PLAN.md](PLAN.md).
 | Vocals / genre / mood (AST model estimates), tempo / energy (measured) | implemented ([attributes](#attributes)); checked on the 11-track starter catalog only; mood is the weakest |
 | Vocals / genre / mood / energy / tempo filters | implemented ([filters](#filters-and-reasons)) |
 | A short evidence-based reason for every result | implemented ([reasons](#filters-and-reasons)); **ship only after** an agreement check against labelled tracks |
-| Any search ("gym", "road trip", "rainy day") read into a sound plus energy and tempo boosts | implemented, distilled from a local language model ([query interpretation](#query-interpretation)); on fixed evaluation sets 14/20 activities at the right energy level (none at the opposite one) and 46/46 everyday situations given a sound; FMA ranking and listener checks pending |
+| Any search ("gym", "road trip", "rainy day") read into a sound plus energy and tempo boosts | implemented: gemma3:4b in-process, with a reader distilled from it as fallback ([query interpretation](#query-interpretation)); for the distilled reader, on fixed evaluation sets 14/20 activities at the right energy level (none at the opposite one) and 46/46 everyday situations given a sound; FMA ranking and listener checks pending |
 
 ## Running it
 
@@ -233,8 +233,17 @@ CLAP understands sounds, not situations: "music for the gym" barely moved its ra
 FMA tracks the gym query correlated −0.04 with measured energy). `intents.py` implements the
 design doc's P0 item "map from general query space to constrained query space".
 
-A language model reads situations well, but `gemma3:4b` costs ~5.5 s a search on a laptop CPU
-and needs Ollama, so its reading is **distilled**. Offline, once, it brainstormed and labelled
+**By default `gemma3:4b` reads each search** (`intent_llm.py`), in-process through
+llama-cpp-python: no Ollama, and the 2.5 GB model downloads from Hugging Face on first use. It
+reads into the same JSON schema used to write the labels below, and its sound description is
+blended in the same way. On a test set written by a separate model it read 96% of energy
+searches at the right level, against 68% for the distilled reader, and it handles negations
+("no slow songs" → high). The cost is ~5.5–6.5 s per new search on a laptop CPU (repeats are
+cached), over the 2 s target; a GPU build of llama-cpp-python brings it to ~1 s.
+
+**The distilled reader is the fallback**, and the whole reader with `QUERY_READER=distilled` /
+`--reader distilled`: it answers whenever gemma cannot load (no llama-cpp-python wheel, no
+network for the first download) or a reply cannot be read. Offline, once, gemma brainstormed and labelled
 2,159 short searches (`intent_teacher.py` → `intent_labels.json`, committed; phrases copying an
 evaluation query are dropped). At search time a sentence model (`all-MiniLM-L6-v2`, ~5 ms on CPU)
 finds the 15 most similar labelled searches, and:
@@ -400,6 +409,7 @@ leaving them blank. Audio is git-ignored; ship the files out of band.
 | `evidence.py` | evidence per result, query agreement, `short_reason` / `summarize` |
 | `agreement.py` | compares attributes with labelled tracks |
 | `intents.py` | query interpretation: the nearest labelled searches → sound, energy and tempo boosts |
+| `intent_llm.py` | gemma3:4b reads each search in-process (llama-cpp-python), with `intents.py` as fallback |
 | `intent_teacher.py` | writes `intent_labels.json` with a local language model (Ollama); offline only |
 | `intent_labels.json` | 2,159 searches as `gemma3:4b` read them, with the teacher's identity and prompt hash |
 | `intent_eval.py` | recognition and ranking checks on the fixed `intent_eval_queries*.json` sets |

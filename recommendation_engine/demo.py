@@ -30,7 +30,7 @@ from .evidence import (
 )
 from .filters import ENERGY_BANDS, AttributeFilters
 from .index import build_index, load_index
-from .intents import QueryInterpreter, read_query
+from .intents import read_query
 from .manifest import load_manifest
 
 DEFAULT_INDEX_DIR = ".index"
@@ -120,8 +120,13 @@ def cmd_search(args: argparse.Namespace) -> int:
     catalog = load_index(args.index_dir)
     attributes = _attributes(args, catalog, filters)
     encoder = ClapEncoder(space=catalog.space, device=args.device)
-    interpreter = (None if args.no_infer
-                   else QueryInterpreter.load(encoder.embed_text, encoder.space.describe()))
+    interpreter = None
+    if not args.no_infer:
+        from .intent_llm import load_reader
+
+        interpreter, reader = load_reader(encoder.embed_text, encoder.space.describe(),
+                                          reader=args.reader)
+        print(f"query reader: {reader}")
     query_vector, applied = read_query(
         args.query, filters, encode=lambda text: encoder.embed_text([text])[0],
         interpreter=interpreter, measurable=attributes is not None,
@@ -202,6 +207,9 @@ def build_parser() -> argparse.ArgumentParser:
     search_cmd.add_argument("--device", default="cpu", help="device for text encoding")
     search_cmd.add_argument("--no-infer", action="store_true",
                             help="send the query to CLAP as typed: no query interpretation")
+    search_cmd.add_argument("--reader", choices=("gemma", "distilled"), default="gemma",
+                            help="gemma3:4b in-process (falls back to distilled when it "
+                                 "cannot load), or the distilled reader alone")
     search_cmd.add_argument(
         "--max-per-artist",
         type=int,

@@ -14,11 +14,17 @@ uv run uvicorn api.app:app --port 8000      # interactive docs at http://localho
 | `DEVICE` | `cpu` | device for query text encoding (`mps`, `cuda`, `auto`) |
 | `PUBLIC_API_URL` | request URL | base for `previewUrl` links, when the API sits behind a proxy |
 | `QUERY_INTERPRETATION` | `on` | `off` sends every query to CLAP as typed, with no reading |
+| `QUERY_READER` | `gemma` | `gemma`: gemma3:4b reads each search in-process (llama-cpp-python), with the distilled reader as fallback; `distilled`: the distilled reader alone (~5 ms) |
 
 CLAP loads **once** at startup and encodes one warm-up query. With interpretation on, the
-sentence model loads too (~90 MB download once), and the first start encodes the labelled
-searches into `.cache/intents/` (~20 s on CPU; later starts load it in under a second). A reading
-then costs ~5 ms on CPU. Routes are plain `def` (FastAPI runs them in a worker
+distilled reader loads too (~90 MB sentence model once; the first start encodes the labelled
+searches into `.cache/intents/`, ~20 s on CPU), and with `QUERY_READER=gemma` so does gemma3:4b:
+`gemma-3-4b-it-Q4_K_M.gguf` (2.5 GB) downloads from Hugging Face on the first start (~1.5 min
+at 200 Mbit/s) and loads in ~20 s after that. No Ollama is needed. On a laptop CPU gemma takes
+**~5.5-6.5 s per new search** (measured on FMA; over the 2 s target), one search at a time; a
+repeated search is answered from memory (~0.1 s). If llama-cpp-python or the model cannot load,
+or a reply cannot be read, the distilled reader answers instead; `/health` reports which reader
+is active (`queryReader`). Routes are plain `def` (FastAPI runs them in a worker
 thread), never `async def`: CPU-bound encoding would otherwise block every request.
 If the index is missing, the service still starts and answers `503` with the reason.
 

@@ -7,8 +7,11 @@ Environment:
     DEVICE           cpu (default), mps, cuda, or auto — for query text encoding
     PUBLIC_API_URL   base URL for preview links (default: the URL the request arrived on)
     QUERY_INTERPRETATION  on (default) or off — read situations like "gym" as a
-                     sound plus energy and tempo boosts, from the most similar of
-                     ~2,200 searches a language model labelled offline (``intents.py``)
+                     sound plus energy and tempo boosts
+    QUERY_READER     gemma (default) or distilled — gemma3:4b in-process
+                     (``intent_llm.py``, ~2.5 GB download once, ~5.7 s a new search
+                     on CPU), falling back to the distilled reader (``intents.py``,
+                     ~5 ms) whenever gemma is unavailable
 
 The model is loaded once at startup, and every route is a plain ``def``: FastAPI
 runs those in a worker thread, so CPU-bound encoding never blocks the event loop.
@@ -131,6 +134,7 @@ def create_app(recommender: Recommender | None = None) -> FastAPI:
                     os.environ.get("INDEX_DIR", ".index"),
                     device=os.environ.get("DEVICE", "cpu"),
                     interpret=os.environ.get("QUERY_INTERPRETATION", "on") != "off",
+                    reader=os.environ.get("QUERY_READER", "gemma"),
                 )
             except RecommenderError as exc:
                 # Stay up and answer 503 with the reason, rather than crash-looping.
@@ -194,6 +198,7 @@ def create_app(recommender: Recommender | None = None) -> FastAPI:
             "tracks": len(rec.catalog),
             "embeddingSpace": rec.catalog.space.describe(),
             "attributes": rec.attributes is not None,
+            "queryReader": rec.reader,
         }
 
     @app.get("/filters")
